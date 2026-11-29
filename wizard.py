@@ -12,11 +12,14 @@ import shutil
 import subprocess
 import time
 import json
+import grp
+import tempfile
+import urllib.request
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QProgressBar, QTextEdit, QFrame,
-    QLineEdit, QDialogButtonBox
+    QLineEdit, QDialogButtonBox, QCheckBox, QComboBox
 )
 from PySide6.QtCore import Qt, QTimer, Signal, QObject, QThread, QEventLoop
 from PySide6.QtGui import QFont, QColor, QPalette, QGuiApplication
@@ -112,6 +115,54 @@ MODELS = [
 
 # tag of the currently selected model (default: 14b)
 _DEFAULT_MODEL_IDX = 2
+
+# The extra card of the model page: no download here, this computer uses the Ollama of another one
+# (the same link as SKAI Manager → REMOTE PC: skai_remote.py forwards 127.0.0.1:11434 to it).
+REMOTE_IDX = len(MODELS)
+REMOTE_CARD = (
+    None,
+    "Ollama of another PC",
+    "no download",
+    "REMOTE",
+    (
+        "Do not install Ollama or a model on this computer: SKAI uses the\n"
+        "Ollama of another computer on your network (and the model you\n"
+        "downloaded there). Good for light laptops next to a powerful PC.\n"
+        "You can change it later in SKAI Manager (Alt+F9) → REMOTE PC."
+    ),
+    "Needs: Ollama on the other PC, listening on the network (OLLAMA_HOST=0.0.0.0)",
+)
+
+# Embedding models offered on the add-on page, one per kind of PC, in the same order as MODELS:
+# the one in the same position as the chat model just installed is preselected.
+# (ollama_tag, display_name, size, badge, description)
+EMBED_MODELS = [
+    ("all-minilm", "all-MiniLM  ·  23M", "~46 MB", "LIGHT",
+     "Tiny and fast, English only. For PCs with little RAM."),
+    ("nomic-embed-text", "Nomic Embed Text  ·  137M", "~274 MB", "BALANCED",
+     "Good quality on a normal laptop, best with English text."),
+    ("embeddinggemma", "EmbeddingGemma  ·  300M", "~620 MB", "RECOMMENDED",
+     "Multilingual (Italian included), good quality, still light."),
+    ("mxbai-embed-large", "mxbai Embed Large  ·  335M", "~670 MB", "ADVANCED",
+     "High quality for English text, for desktops with a GPU."),
+    ("bge-m3", "BGE-M3  ·  567M", "~1.2 GB", "MAXIMUM QUALITY",
+     "Multilingual, long texts, the best results. For workstations."),
+]
+
+# Optional components offered after Ollama and the model are ready. Each entry is a checkbox;
+# with "choices" a list appears under it when it is checked. Nothing is checked by default.
+ADDONS = [
+    {
+        "key": "embedding",
+        "title": "Embedding model",
+        "desc": ("Lets SKAI search your notes by meaning, not only by their words\n"
+                 "(sk_notes: \"meeting\" also finds \"appointment\"). Downloaded once."),
+        "choices": EMBED_MODELS,
+    },
+]
+
+SKAIFOX_HOST_MANIFEST = "/usr/lib/mozilla/native-messaging-hosts/skaifox_memory.json"
+SKAIFOX_RELEASE_API = "https://api.github.com/repos/Endrx2008/skaifox/releases/latest"
 
 
 def build_stylesheet() -> str:
@@ -297,6 +348,82 @@ QLabel#model_hw {{
     font-size: 10px;
     letter-spacing: 0.5px;
 }}
+QLabel#badge_remote {{
+    color: {ACCENT2};
+    font-size: 10px;
+    font-weight: bold;
+    letter-spacing: 1px;
+    border: 1px solid {ACCENT2};
+    border-radius: 3px;
+    padding: 1px 6px;
+}}
+QLabel#hint {{
+    color: {TEXT_DIM};
+    font-size: 12px;
+}}
+QLabel#error {{
+    color: {RED};
+    font-size: 12px;
+}}
+QLabel#ok {{
+    color: {GREEN};
+    font-size: 12px;
+}}
+QLineEdit {{
+    background-color: {BG2};
+    color: {TEXT};
+    border: 1px solid {BORDER};
+    border-radius: 4px;
+    padding: 10px 12px;
+    font-size: 13px;
+}}
+QLineEdit:focus {{
+    border-color: {ACCENT};
+}}
+QCheckBox {{
+    color: {TEXT};
+    font-size: 14px;
+    font-weight: bold;
+    spacing: 10px;
+    background: transparent;
+}}
+QCheckBox::indicator {{
+    width: 16px;
+    height: 16px;
+    border: 1px solid {BORDER};
+    border-radius: 3px;
+    background-color: {BG};
+}}
+QCheckBox::indicator:checked {{
+    background-color: {ACCENT};
+    border-color: {ACCENT};
+}}
+QComboBox {{
+    background-color: {BG};
+    color: {TEXT};
+    border: 1px solid {BORDER};
+    border-radius: 4px;
+    padding: 8px 12px;
+    font-size: 12px;
+}}
+QComboBox:focus {{
+    border-color: {ACCENT};
+}}
+QComboBox QAbstractItemView {{
+    background-color: {BG2};
+    color: {TEXT};
+    selection-background-color: {ACCENT};
+    selection-color: {ON_ACCENT};
+    border: 1px solid {BORDER};
+}}
+QFrame#addon_card {{
+    background-color: {BG2};
+    border: 1px solid {BORDER};
+    border-radius: 6px;
+}}
+QFrame#addon_card QLabel {{
+    background: transparent;
+}}
 """
 
 
@@ -435,7 +562,7 @@ class _OverlayBase(QWidget):
 class PasswordOverlay(_OverlayBase):
     """Overlay panel that asks the user for the sudo password."""
 
-    def __init__(self, parent):
+    def __init__(self, parent, reason="Root permissions are required to install Ollama."):
         super().__init__(parent, panel_width=420)
 
         # icon + title
@@ -451,10 +578,7 @@ class PasswordOverlay(_OverlayBase):
         self.panel_layout.addLayout(row)
 
         # description
-        desc = QLabel(
-            "Root permissions are required to install Ollama.\n"
-            "Enter your user password."
-        )
+        desc = QLabel(f"{reason}\nEnter your user password.")
         desc.setStyleSheet(f"font-size: 12px; color: {TEXT_DIM};")
         desc.setWordWrap(True)
         self.panel_layout.addWidget(desc)
@@ -504,11 +628,109 @@ class InstallWorker(QObject):
     model_label    = Signal(str)
     finished       = Signal(bool, str)
 
-    def __init__(self, sudo_password: str, model_tag: str = "qwen2.5:14b", install_model: bool = True):
+    def __init__(self, sudo_password: str, model_tag: str = "qwen2.5:14b", install_model: bool = True,
+                 remote=None):
         super().__init__()
         self.sudo_password = sudo_password
         self.model_tag = model_tag
         self.install_model = install_model
+        self.remote = remote          # (host, port): link to another PC's Ollama instead of installing
+        self.relogin = False          # True when the user was added to the group 'skai'
+        self.chat_model = ""          # the model the apps will use (written in the suite settings)
+
+    # ── report(pct, text) for the SKAI Manager jobs the wizard reuses ──
+    def report(self, pct, text):
+        self.log.emit(f"[*] {text}")
+        self.ollama_label.emit(text)
+        if pct is not None:
+            self.ollama_progress.emit(int(pct))
+
+    cancelled = False             # read by the SKAI Manager jobs
+
+    def _sudo(self, *argv) -> int:
+        return self._run_stream(["sudo", "-S", *argv], input_data=self.sudo_password + "\n")
+
+    # ── the steps every SKAI app needs, local Ollama or remote PC ──
+    def _setup_skai_apps(self):
+        """Group 'skai' (write SKAI_ Memory), the SKAI_ Memory host of SKAI for Firefox, and the
+        suite settings with the model the apps use. None of them stops the setup when it fails."""
+        user = getpass.getuser()
+        # 1. SKAI_ Memory: the group 'skai' exists when sk_notes is installed; its members' apps may write
+        try:
+            members = grp.getgrnam("skai").gr_mem
+        except KeyError:
+            members = None
+            self.log.emit("[!] Group 'skai' not found (sk_notes not installed): SKAI_ Memory skipped.")
+        if members is not None and user not in members:
+            if self._sudo("usermod", "-aG", "skai", user) == 0:
+                self.relogin = True
+                self.log.emit(f"[✓] {user} added to the group 'skai' (SKAI_ Memory; counts from the next login).")
+            else:
+                self.log.emit("[!] usermod failed: SKAI apps will not be able to write SKAI_ Memory.")
+        elif members is not None:
+            self.log.emit(f"[✓] {user} is already in the group 'skai'.")
+
+        # 2. SKAI for Firefox reaches SKAI_ Memory through a small native host (package skaifox-memory)
+        if (shutil.which("firefox") or shutil.which("firefox-esr")) and not os.path.exists(SKAIFOX_HOST_MANIFEST):
+            self._install_skaifox_host()
+
+        # 3. ~/.config/skorpion-suite/settings.json: Ollama address + the model with the most parameters
+        try:
+            import skai_manager as skm
+            self.chat_model = skm.write_suite_settings(skm.api_models(skm.LOCAL_URL, timeout=15))
+            self.log.emit(f"[✓] SKAI apps will use {self.chat_model or 'the biggest model'} "
+                          f"({skm.SUITE_SETTINGS_FILE}).")
+        except Exception as e:
+            self.log.emit(f"[!] Suite settings not written: {e}")
+
+    def _install_skaifox_host(self):
+        self.log.emit("[*] Installing the SKAI_ Memory host of SKAI for Firefox (skaifox-memory)...")
+        try:
+            req = urllib.request.Request(SKAIFOX_RELEASE_API, headers={"User-Agent": "skai-wizard",
+                                                                        "Accept": "application/vnd.github+json"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                assets = json.loads(r.read()).get("assets", [])
+            url = next(a["browser_download_url"] for a in assets
+                       if re.fullmatch(r"skaifox-memory_[\w.~+-]+_all\.deb", a.get("name", "")))
+        except StopIteration:
+            self.log.emit("[!] The latest skaifox release has no skaifox-memory package: skipped.")
+            return
+        except Exception as e:
+            self.log.emit(f"[!] Could not read the skaifox release ({e}): skipped.")
+            return
+        fd, deb = tempfile.mkstemp(prefix="skaifox-memory-", suffix="_all.deb")
+        os.close(fd)
+        try:
+            if self._run_stream(["curl", "-fsSL", "-o", deb, url]) != 0:
+                self.log.emit("[!] Download of skaifox-memory failed: skipped.")
+                return
+            os.chmod(deb, 0o644)  # apt reads it as the user _apt
+            rc = self._sudo("env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", deb)
+            if rc == 0:
+                self.log.emit("[✓] skaifox-memory installed (restart Firefox to use it).")
+            else:
+                self.log.emit(f"[!] apt-get install skaifox-memory failed (exit {rc}).")
+        finally:
+            try:
+                os.remove(deb)
+            except OSError:
+                pass
+
+    # ── remote PC: no Ollama, no model on this computer ──
+    def _run_remote(self):
+        import skai_manager as skm
+        host, port = self.remote
+        self.ollama_progress.emit(10)
+        skm.job_connect(self, host, port, self.sudo_password)
+        self.ollama_progress.emit(100)
+        self.ollama_label.emit(f"Linked to {host}:{port} ✓")
+        self.log.emit(f"[✓] This computer uses the Ollama of {host}:{port}.")
+        self.model_label.emit("Setting up the SKAI apps...")
+        self.model_progress.emit(30)
+        self._setup_skai_apps()
+        self.model_progress.emit(100)
+        self.model_label.emit("SKAI apps ready ✓")
+        self.finished.emit(True, "Setup completed successfully!")
 
     # ── helper: run with line-by-line output ─────────────────
     def _run_stream(self, cmd, on_line=None, input_data=None):
@@ -637,6 +859,10 @@ class InstallWorker(QObject):
     # ── run ─────────────────────────────────────────────────────
     def run(self):
         try:
+            if self.remote:
+                self._run_remote()
+                return
+
             # ══ STEP 1: install Ollama ══════════════════════════
             self.ollama_label.emit("Downloading install script...")
             self.ollama_progress.emit(3)
@@ -791,10 +1017,83 @@ class InstallWorker(QObject):
             else:
                 self.log.emit(f"[✓] chmod -R 755 {models_dir}")
 
+            # ══ STEP 6: what the SKAI apps need (SKAI_ Memory, Firefox host, settings) ══
+            self._setup_skai_apps()
+
             self.finished.emit(True, "Setup completed successfully!")
 
         except Exception as e:
             self.finished.emit(False, str(e))
+
+
+class AddonWorker(QObject):
+    """Downloads the Ollama models chosen on the add-on page, one after the other."""
+    log      = Signal(str)
+    progress = Signal(int)
+    label    = Signal(str)
+    finished = Signal(list)          # [(tag, error or "")]
+
+    def __init__(self, tags):
+        super().__init__()
+        self.tags = tags
+
+    def run(self):
+        results = []
+        for tag in self.tags:
+            self.log.emit(f"[*] ollama pull {tag} ...")
+            self.label.emit(f"Starting download of {tag}...")
+            self.progress.emit(0)
+            try:
+                self._pull(tag)
+                self.log.emit(f"[✓] {tag} ready.")
+                results.append((tag, ""))
+            except Exception as e:
+                self.log.emit(f"[!] {tag}: {e}")
+                results.append((tag, str(e)))
+        self.finished.emit(results)
+
+    def _pull(self, tag):
+        body = json.dumps({"model": tag, "stream": True}).encode()
+        req = urllib.request.Request("http://127.0.0.1:11434/api/pull", data=body,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=900) as r:
+            for raw in r:
+                if not raw.strip():
+                    continue
+                data = json.loads(raw)
+                if data.get("error"):
+                    raise RuntimeError(data["error"])
+                total, done = data.get("total"), data.get("completed")
+                if data.get("status") == "success":
+                    self.progress.emit(100)
+                    self.label.emit(f"{tag} ready ✓")
+                    return
+                if total and done is not None:
+                    self.progress.emit(int(done * 100 / total))
+                    self.label.emit(f"Download: {done / 1e6:.0f} MB / {total / 1e6:.0f} MB")
+        raise RuntimeError("the download stopped before it was complete")
+
+
+class _TestRemote(QThread):
+    """SKAI Manager's TEST of a remote Ollama, off the UI thread."""
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, host, port):
+        super().__init__()
+        self.host, self.port = host, port
+
+    cancelled = False
+
+    def report(self, pct, text):
+        pass
+
+    def run(self):
+        try:
+            import skai_manager as skm
+            self.done.emit(skm.job_test_remote(self, self.host, self.port))
+        except Exception as e:
+            self.failed.emit(str(e))
 
 
 # ──────────────────────────── UI ────────────────────────────────
@@ -806,8 +1105,16 @@ class SkaiSetupWindow(QMainWindow):
         self.setStyleSheet(STYLESHEET)
         self.showFullScreen()
         self._install_model = True
-        self._selected_model_idx = _DEFAULT_MODEL_IDX  # index in MODELS
+        self._selected_model_idx = _DEFAULT_MODEL_IDX  # index in MODELS, or REMOTE_IDX
         self._screen = None
+        self._remote_text = ""         # what the user wrote on the remote PC page
+        self._remote_ok = None         # (host, port, test result) of the last good TEST
+        self._remote = None            # (host, port) the install links to, None = local Ollama
+        self._relogin = False          # the user joined the group 'skai': log out and back in
+        self._chat_model = ""          # the model the SKAI apps will use
+        self._addon_checked = {}       # add-on key -> checked (nothing by default)
+        self._addon_choice = {}        # add-on key -> index in its choices
+        self._addon_results = []       # [(tag, error)] of the add-on downloads
         self._build_ui()
         self._show_welcome()
 
@@ -905,7 +1212,7 @@ class SkaiSetupWindow(QMainWindow):
         self._screen = self._show_welcome
         self._clear_content()
 
-        _, name, size, _, _, _ = MODELS[self._selected_model_idx]
+        _, name, size, _, _, _ = self._card(self._selected_model_idx)
         msg = QLabel(
             "Welcome to Skorpion_OS.\n\n"
             "SKAI integrates a local AI model directly into your system,\n"
@@ -957,11 +1264,11 @@ class SkaiSetupWindow(QMainWindow):
 
         # badge objectName → color
         badge_names = ["badge_light", "badge_balanced", "badge_default",
-                       "badge_advanced", "badge_max"]
+                       "badge_advanced", "badge_max", "badge_remote"]
 
         self._model_card_frames = []
 
-        for i, (tag, name, size, badge, desc, hw) in enumerate(MODELS):
+        for i, (tag, name, size, badge, desc, hw) in enumerate(MODELS + [REMOTE_CARD]):
             card = QFrame()
             card.setObjectName(
                 "model_card_selected" if i == self._selected_model_idx else "model_card"
@@ -1033,7 +1340,8 @@ class SkaiSetupWindow(QMainWindow):
         self._btn_confirm_model = QPushButton("  Continue  →")
         self._btn_confirm_model.setObjectName("primary")
         self._btn_confirm_model.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_confirm_model.clicked.connect(self._show_confirm)
+        self._btn_confirm_model.clicked.connect(
+            lambda: self._show_remote() if self._selected_model_idx == REMOTE_IDX else self._show_confirm())
 
         btn_back = QPushButton("← Back")
         btn_back.setObjectName("secondary")
@@ -1044,6 +1352,10 @@ class SkaiSetupWindow(QMainWindow):
         btn_row.addWidget(btn_back)
         btn_row.addStretch()
         self.content.addLayout(btn_row)
+
+    @staticmethod
+    def _card(idx: int):
+        return REMOTE_CARD if idx == REMOTE_IDX else MODELS[idx]
 
     def _select_model(self, idx: int):
         """Updates the highlighted card and the chosen model index."""
@@ -1095,17 +1407,136 @@ class SkaiSetupWindow(QMainWindow):
         btn_row.addStretch()
         self.content.addLayout(btn_row)
 
+    # ── Screen 1d — remote PC ─────────────────────────────────
+    def _show_remote(self):
+        self._screen = self._show_remote
+        self._clear_content()
+
+        intro = QLabel("Use the Ollama of another PC")
+        intro.setObjectName("section")
+        self.content.addWidget(intro)
+        self.content.addSpacing(12)
+
+        lbl = QLabel(
+            "Write the address of the computer that runs Ollama (IP or name, port 11434 if you\n"
+            "do not write one), press TEST, then CONNECT. Nothing is downloaded on this computer:\n"
+            "every SKAI app keeps talking to localhost:11434 and the other PC does the work.\n\n"
+            "On the other PC Ollama must listen on the network (OLLAMA_HOST=0.0.0.0) and have\n"
+            "the model already downloaded."
+        )
+        lbl.setObjectName("hint")
+        self.content.addWidget(lbl)
+        self.content.addSpacing(20)
+
+        row = QHBoxLayout()
+        self._remote_edit = QLineEdit(self._remote_text)
+        self._remote_edit.setPlaceholderText("e.g. 192.168.1.20  or  workstation.lan:11434")
+        self._remote_edit.textEdited.connect(self._remote_edited)
+        self._remote_edit.returnPressed.connect(self._test_remote)
+        row.addWidget(self._remote_edit, 1)
+        self._btn_test = QPushButton("TEST")
+        self._btn_test.setObjectName("secondary")
+        self._btn_test.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_test.clicked.connect(self._test_remote)
+        row.addWidget(self._btn_test)
+        self.content.addLayout(row)
+        self.content.addSpacing(10)
+
+        self._remote_result = QLabel("")
+        self._remote_result.setWordWrap(True)
+        self._remote_result.setObjectName("hint")
+        self.content.addWidget(self._remote_result)
+        self.content.addSpacing(30)
+
+        btn_row = QHBoxLayout()
+        self._btn_connect = QPushButton("  CONNECT  →")
+        self._btn_connect.setObjectName("primary")
+        self._btn_connect.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_connect.clicked.connect(lambda: self._start_install(remote=self._remote_ok[:2]))
+        btn_back = QPushButton("← Back")
+        btn_back.setObjectName("secondary")
+        btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_back.clicked.connect(self._show_model_select)
+        btn_row.addWidget(self._btn_connect)
+        btn_row.addWidget(btn_back)
+        btn_row.addStretch()
+        self.content.addLayout(btn_row)
+
+        if self._remote_ok:
+            self._show_remote_ok(self._remote_ok[2])
+        self._btn_connect.setEnabled(self._remote_ok is not None)
+        self._remote_edit.setFocus()
+
+    def _remote_edited(self, text):
+        self._remote_text = text
+        self._remote_ok = None           # a new address must be tested again
+        self._btn_connect.setEnabled(False)
+        self._remote_result.setText("")
+
+    def _test_remote(self):
+        import skai_manager as skm
+        try:
+            host, port = skm.parse_endpoint(self._remote_edit.text())
+        except ValueError as e:
+            self._remote_result.setObjectName("error")
+            self._remote_result.setText(str(e))
+            self._repolish(self._remote_result)
+            return
+        self._btn_test.setEnabled(False)
+        self._remote_result.setObjectName("hint")
+        self._remote_result.setText(f"Contacting {host}:{port}…")
+        self._repolish(self._remote_result)
+        self._tester = _TestRemote(host, port)
+        self._tester.done.connect(lambda res: self._remote_tested(host, port, res))
+        self._tester.failed.connect(self._remote_failed)
+        self._tester.start()
+
+    def _remote_tested(self, host, port, res):
+        self._btn_test.setEnabled(True)
+        if not res["models"]:
+            self._remote_failed(f"{host}:{port} runs Ollama {res['version']}, but has no model. "
+                                "Download one there first (ollama pull …).")
+            return
+        self._remote_ok = (host, port, res)
+        self._show_remote_ok(res)
+        self._btn_connect.setEnabled(True)
+
+    def _show_remote_ok(self, res):
+        import skai_manager as skm
+        best = skm.best_model(res["models"])
+        self._remote_result.setObjectName("ok")
+        self._remote_result.setText(
+            f"✓ Ollama {res['version']}, {len(res['models'])} model(s). "
+            f"SKAI will use {best['name']} (the one with the most parameters).")
+        self._repolish(self._remote_result)
+
+    def _remote_failed(self, msg):
+        self._btn_test.setEnabled(True)
+        self._remote_ok = None
+        self._btn_connect.setEnabled(False)
+        self._remote_result.setObjectName("error")
+        self._remote_result.setText(msg)
+        self._repolish(self._remote_result)
+
+    @staticmethod
+    def _repolish(w):
+        w.style().unpolish(w)
+        w.style().polish(w)
+
     # ── Screen 2 — installation ─────────────────────────────────
-    def _start_install(self):
+    def _start_install(self, remote=None):
         # ── ask for password before building the screen ─────
         password = None
         show_err = False
         while True:
-            overlay = PasswordOverlay(self.centralWidget())
+            overlay = PasswordOverlay(
+                self.centralWidget(),
+                "Root permissions are required to set up SKAI." if remote
+                else "Root permissions are required to install Ollama.")
             if show_err:
                 overlay.show_error()
             if not self._run_overlay(overlay):
-                self._show_confirm()
+                self._screen()
                 return
             pwd = overlay.password()
             if not pwd:
@@ -1129,21 +1560,22 @@ class SkaiSetupWindow(QMainWindow):
                 continue
 
         self._clear_content()
+        self._remote = remote
 
-        tag, name, _, _, _, _ = MODELS[self._selected_model_idx]
+        tag, name, _, _, _, _ = self._card(self._selected_model_idx)
 
         # ── Ollama bar ──
-        lbl_ollama = QLabel("Ollama")
+        lbl_ollama = QLabel(f"Remote PC  {remote[0]}:{remote[1]}" if remote else "Ollama")
         lbl_ollama.setObjectName("section")
         self.content.addWidget(lbl_ollama)
         self.content.addSpacing(4)
 
-        self._bar_ollama = StepBar("Downloading install script...")
+        self._bar_ollama = StepBar("Linking..." if remote else "Downloading install script...")
         self.content.addWidget(self._bar_ollama)
         self.content.addSpacing(20)
 
         # ── Model bar ──
-        lbl_model = QLabel(f"Model  {tag}")
+        lbl_model = QLabel("SKAI apps" if remote else f"Model  {tag}")
         lbl_model.setObjectName("section")
         self.content.addWidget(lbl_model)
         self.content.addSpacing(4)
@@ -1161,7 +1593,7 @@ class SkaiSetupWindow(QMainWindow):
         # ── Thread ──
         self.btn_theme.setEnabled(False)  # the install screen cannot be redrawn
         self._thread = QThread()
-        self._worker = InstallWorker(sudo_password=password, model_tag=tag)
+        self._worker = InstallWorker(sudo_password=password, model_tag=tag, remote=remote)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.log.connect(self._append_log)
@@ -1189,7 +1621,134 @@ class SkaiSetupWindow(QMainWindow):
         self._thread.quit()
         self._thread.wait()
         self.btn_theme.setEnabled(True)
-        self._show_finish(success, msg)
+        self._relogin = self._worker.relogin
+        self._chat_model = self._worker.chat_model
+        if success and not self._remote:
+            self._show_addons()     # Ollama and the model are ready: optional extras
+        else:
+            self._show_finish(success, msg)
+
+    # ── Screen 3 — add-ons (after a local install) ─────────────────
+    def _show_addons(self):
+        self._screen = self._show_addons
+        self._clear_content()
+
+        intro = QLabel("Add-ons")
+        intro.setObjectName("section")
+        self.content.addWidget(intro)
+        self.content.addSpacing(8)
+        hint = QLabel("Ollama and the model are ready. Optional extras for the SKAI apps: check what you\n"
+                      "want, then press the button. You can skip them all.")
+        hint.setObjectName("hint")
+        self.content.addWidget(hint)
+        self.content.addSpacing(16)
+
+        # the tier of the chat model just installed (same position in MODELS and in each list of choices)
+        tier = next((i for i, m in enumerate(MODELS) if m[0] == self._chat_model), None)
+        self._addon_widgets = {}
+        for addon in ADDONS:
+            key = addon["key"]
+            card = QFrame()
+            card.setObjectName("addon_card")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(16, 12, 16, 12)
+            lay.setSpacing(8)
+            box = QCheckBox(addon["title"])
+            box.setChecked(self._addon_checked.get(key, False))
+            box.setCursor(Qt.CursorShape.PointingHandCursor)
+            lay.addWidget(box)
+            desc = QLabel(addon["desc"])
+            desc.setObjectName("model_desc")
+            lay.addWidget(desc)
+            combo = None
+            if addon.get("choices"):
+                combo = QComboBox()
+                combo.addItem("Choose the one for your PC…", None)
+                for i, (tag, name, size, badge, cdesc) in enumerate(addon["choices"]):
+                    combo.addItem(f"{badge}  ·  {name}  ({size})  —  {cdesc}", i)
+                if key in self._addon_choice:
+                    combo.setCurrentIndex(self._addon_choice[key] + 1)
+                elif tier is not None and tier < len(addon["choices"]):
+                    combo.setCurrentIndex(tier + 1)
+                combo.setVisible(box.isChecked())
+                combo.currentIndexChanged.connect(lambda _i, k=key: self._addon_changed(k))
+                lay.addWidget(combo)
+            box.toggled.connect(lambda _c, k=key: self._addon_changed(k))
+            self._addon_widgets[key] = (box, combo)
+            self.content.addWidget(card)
+            self.content.addSpacing(8)
+
+        self.content.addSpacing(20)
+        btn_row = QHBoxLayout()
+        self._btn_addons = QPushButton()
+        self._btn_addons.setObjectName("primary")
+        self._btn_addons.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_addons.clicked.connect(self._start_addons)
+        btn_row.addWidget(self._btn_addons)
+        btn_row.addStretch()
+        self.content.addLayout(btn_row)
+        self._addon_changed(None)
+
+    def _addon_changed(self, _key):
+        """Keeps the choices (for a theme switch), shows each list only when its box is checked,
+        and names the button after what it will do."""
+        chosen, ready = [], True
+        for key, (box, combo) in self._addon_widgets.items():
+            self._addon_checked[key] = box.isChecked()
+            if combo is not None:
+                combo.setVisible(box.isChecked())
+                if combo.currentData() is not None:
+                    self._addon_choice[key] = combo.currentData()
+            if box.isChecked():
+                if combo is not None and combo.currentData() is None:
+                    ready = False      # checked, but the user has not chosen which one yet
+                chosen.append(key)
+        self._btn_addons.setText("  Install selected  →" if chosen else "  Continue  →")
+        self._btn_addons.setEnabled(ready)
+
+    def _addon_tags(self):
+        tags = []
+        for addon in ADDONS:
+            key = addon["key"]
+            if self._addon_checked.get(key) and addon.get("choices") and key in self._addon_choice:
+                tags.append(addon["choices"][self._addon_choice[key]][0])
+        return tags
+
+    def _start_addons(self):
+        tags = self._addon_tags()
+        if not tags:
+            self._show_finish(True, "Setup completed successfully!")
+            return
+        self._clear_content()
+        lbl = QLabel("Add-ons  " + ", ".join(tags))
+        lbl.setObjectName("section")
+        self.content.addWidget(lbl)
+        self.content.addSpacing(4)
+        self._bar_addons = StepBar("Starting...")
+        self.content.addWidget(self._bar_addons)
+        self.content.addSpacing(20)
+        self.log_view = QTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setFixedHeight(260)
+        self.content.addWidget(self.log_view)
+
+        self.btn_theme.setEnabled(False)
+        self._thread = QThread()
+        self._addon_worker = AddonWorker(tags)
+        self._addon_worker.moveToThread(self._thread)
+        self._thread.started.connect(self._addon_worker.run)
+        self._addon_worker.log.connect(self._append_log)
+        self._addon_worker.progress.connect(self._bar_addons.set_value)
+        self._addon_worker.label.connect(self._bar_addons.set_label)
+        self._addon_worker.finished.connect(self._on_addons_done)
+        self._thread.start()
+
+    def _on_addons_done(self, results):
+        self._thread.quit()
+        self._thread.wait()
+        self.btn_theme.setEnabled(True)
+        self._addon_results = results
+        self._show_finish(True, "Setup completed successfully!")
 
     def _show_finish(self, success: bool, msg: str):
         self._screen = lambda: self._show_finish(success, msg)
@@ -1207,8 +1766,19 @@ class SkaiSetupWindow(QMainWindow):
         lbl_msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.content.addWidget(lbl_msg)
 
-        if success:
-            note = QLabel("Restart the terminal or run  `ollama serve`  to use SKAI.")
+        notes = []
+        if success and not self._remote:
+            notes.append("Restart the terminal or run  `ollama serve`  to use SKAI.")
+        if success and self._remote:
+            notes.append(f"SKAI uses the Ollama of {self._remote[0]}:{self._remote[1]} "
+                         "(SKAI Manager, Alt+F9 → REMOTE PC).")
+        failed = [tag for tag, err in self._addon_results if err]
+        if failed:
+            notes.append("Not downloaded: " + ", ".join(failed) + " (SKAI Manager can download it later).")
+        if success and self._relogin:
+            notes.append("Log out and log back in: then the SKAI apps can write their shared memory.")
+        for text in notes:
+            note = QLabel(text)
             note.setStyleSheet(f"font-size:12px; color:{TEXT_DIM}; margin-top:8px;")
             note.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.content.addWidget(note)

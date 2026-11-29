@@ -15,7 +15,10 @@ does nothing).
              (skai_remote.py forwards 127.0.0.1:11434 to it).
 
 Every Skorpion app uses the installed model with the MOST PARAMETERS, so
-one model at a time is enough: the app warns about that before every download."""
+one model at a time is enough: the app warns about that before every download.
+Each time it reads the state it also writes that model (and the Ollama address)
+in ~/.config/skorpion-suite/settings.json, so the apps follow a new download,
+a removal or a remote PC."""
 
 import os
 import re
@@ -56,6 +59,8 @@ CONFIG_HOME = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or pathlib.Path.hom
 REMOTE_FILE = CONFIG_HOME / "skai" / "remote.json"
 USER_UNIT_FILE = CONFIG_HOME / "systemd" / "user" / REMOTE_UNIT
 MODELS_DIR = "/usr/share/ollama/.ollama/models"  # set by the wizard's systemd override
+SUITE_SETTINGS_FILE = CONFIG_HOME / "skorpion-suite" / "settings.json"  # Ollama host + model for the apps
+SUITE_OLLAMA_HOST = f"http://localhost:{OLLAMA_PORT}"
 
 LIBRARY_URL = "https://ollama.com"
 REGISTRY_URL = "https://registry.ollama.ai/v2"
@@ -204,6 +209,31 @@ def save_remote(cfg):
     REMOTE_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
+def write_suite_settings(models):
+    """Tell the Skorpion apps which Ollama and which model to use: ~/.config/skorpion-suite/settings.json,
+    keys ollama_host and ollama_model (read by sk_notes). The host stays this computer's Ollama port also
+    with a remote PC (skai_remote.py forwards it); the model is the one with the most parameters among
+    those Ollama lists there, "" when there is none (= the apps choose). Other keys are kept; the file
+    is only written when something changes. Returns the model name written."""
+    best = best_model(models)
+    model = best["name"] if best else ""
+    data = {}
+    try:
+        data = json.loads(SUITE_SETTINGS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    if data.get("ollama_host") == SUITE_OLLAMA_HOST and data.get("ollama_model") == model:
+        return model
+    data.update({"ollama_host": SUITE_OLLAMA_HOST, "ollama_model": model})
+    SUITE_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SUITE_SETTINGS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, SUITE_SETTINGS_FILE)
+    return model
+
+
 def read_state():
     """Everything the window shows, read in one go (worker thread)."""
     st = {
@@ -222,6 +252,11 @@ def read_state():
         st["models"] = api_models(LOCAL_URL)
     except Exception as e:
         st["error"] = str(e)
+        return st
+    try:  # a new download, a removal or a remote PC changes the model the apps must use
+        write_suite_settings(st["models"])
+    except Exception as e:
+        print(f"skai_manager: {SUITE_SETTINGS_FILE} not written: {e}", file=sys.stderr)
     return st
 
 

@@ -11,7 +11,14 @@ la procedura guidata che parte al primo avvio e SKAI Manager per tutto il resto.
 - **Procedura guidata di SKAI** (`wizard.py`, tutte le edizioni) — parte al primo avvio. Installa Ollama
   (lo `install.sh` ufficiale, chiede la password di sudo), permette a Ollama di rispondere al browser e
   ai componenti aggiuntivi (`OLLAMA_ORIGINS=*`) e scarica il modello scelto tra le schede Qwen 2.5.
-  Finita la configurazione si cancella da sola; fino ad allora SKAI Manager non fa nulla.
+  L'ultima scheda, **Ollama di un altro PC**, non installa nulla e collega questo computer all'Ollama di
+  un altro, come PC remoto di SKAI Manager. Poi prepara le app SKAI: aggiunge l'utente al gruppo `skai`
+  (così le app possono scrivere in SKAI_ Memory, dal login successivo), installa `skaifox-memory`
+  (l'host della memoria di SKAI per Firefox, dall'ultima release di skaifox) se c'è Firefox, e scrive il
+  modello in `~/.config/skorpion-suite/settings.json`. Dopo un'installazione locale la pagina
+  **Add-on** propone un modello di embedding (nessuna casella spuntata di default; è preselezionato
+  quello della stessa fascia di PC del modello di chat). Finita la configurazione si cancella da sola;
+  fino ad allora SKAI Manager non fa nulla.
 - **SKAI Manager** (`skai_manager.py`, **Alt + F9**, tutte le edizioni):
   - **Modelli** — scarica un modello Qwen 2.5 (3B, 7B, 14B *consigliato*, 32B, 72B) o qualsiasi modello
     cercato per nome nella libreria di Ollama, e rimuove i modelli. Ogni app Skorpion usa il modello
@@ -20,6 +27,8 @@ la procedura guidata che parte al primo avvio e SKAI Manager per tutto il resto.
   - **PC remoto** — usa l'Ollama di un altro computer: `skai_remote.py`, avviato dal servizio utente
     `skai-remote.service`, ascolta su `127.0.0.1:11434` e passa ogni connessione a quel computer, così
     tutte le app continuano a funzionare senza modifiche. L'indirizzo è salvato in `~/.config/skai/remote.json`.
+  - Ogni volta che legge lo stato scrive in `~/.config/skorpion-suite/settings.json` il modello usato
+    dalle app (quello con più parametri, locale o sul PC remoto) e l'indirizzo di Ollama.
 
 Internet serve per installare Ollama e scaricare i modelli; dopo, SKAI funziona offline.
 

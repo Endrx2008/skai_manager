@@ -10,8 +10,14 @@ Already installed in `~/.launcher/`: nothing to download, and there is no releas
 
 - **SKAI setup wizard** (`wizard.py`, every edition) — runs at first boot. It installs Ollama (official
   `install.sh`, asks for the sudo password), lets Ollama answer the browser and the add-ons
-  (`OLLAMA_ORIGINS=*`) and downloads the model chosen from the Qwen 2.5 cards. When the setup is over
-  it deletes itself; until then SKAI Manager does nothing.
+  (`OLLAMA_ORIGINS=*`) and downloads the model chosen from the Qwen 2.5 cards. The last card,
+  **Ollama of another PC**, installs nothing and links this computer to another one's Ollama, like
+  SKAI Manager's Remote PC. Then it gets the SKAI apps ready: adds the user to the group `skai` (so the
+  apps can write SKAI_ Memory, from the next login), installs `skaifox-memory` (the memory host of
+  SKAI for Firefox, from the latest skaifox release) when Firefox is there, and writes the model in
+  `~/.config/skorpion-suite/settings.json`. After a local install an **Add-ons** page offers an
+  embedding model (nothing checked by default; the one for the same kind of PC as the chat model is
+  preselected). When the setup is over it deletes itself; until then SKAI Manager does nothing.
 - **SKAI Manager** (`skai_manager.py`, **Alt + F9**, every edition):
   - **Models** — download a Qwen 2.5 model (3B, 7B, 14B *recommended*, 32B, 72B) or any model found by
     name in the Ollama library, and remove models. Every Skorpion app uses the installed model with
@@ -20,6 +26,8 @@ Already installed in `~/.launcher/`: nothing to download, and there is no releas
   - **Remote PC** — use the Ollama of another computer: `skai_remote.py`, started by the user service
     `skai-remote.service`, listens on `127.0.0.1:11434` and passes every connection to that computer,
     so every app keeps working unchanged. The address is kept in `~/.config/skai/remote.json`.
+  - Every time it reads the state it writes the model the apps use (the one with the most parameters,
+    local or on the remote PC) and the Ollama address in `~/.config/skorpion-suite/settings.json`.
 
 The internet is needed to install Ollama and to download models; after that SKAI works offline.
 
