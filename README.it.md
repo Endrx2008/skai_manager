@@ -1,4 +1,4 @@
-# skai_manager — procedura guidata di SKAI e SKAI Manager
+# skai_manager: procedura guidata di SKAI e SKAI Manager
 
 Il centro di controllo di **SKAI**, l'IA locale di [Skorpion OS](https://github.com/Endrx2008/skorpion_os):
 la procedura guidata che parte al primo avvio e SKAI Manager per tutto il resto.
@@ -12,7 +12,7 @@ La copia in una ISO è la versione pronta nel momento in cui è stata creata, qu
 repository possono esserci già aggiornamenti più recenti: arrivano in Skorpion OS con la versione
 successiva.
 
-- **Procedura guidata di SKAI** (`wizard.py`, tutte le edizioni) — parte al primo avvio. Installa Ollama
+- **Procedura guidata di SKAI** (`wizard.py`, tutte le edizioni): parte al primo avvio. Installa Ollama
   (lo `install.sh` ufficiale, chiede la password di sudo), permette a Ollama di rispondere al browser e
   ai componenti aggiuntivi (`OLLAMA_ORIGINS=*`) e scarica il modello scelto tra le schede Qwen 2.5.
   L'ultima scheda, **Ollama di un altro PC**, non installa nulla e collega questo computer all'Ollama di
@@ -24,11 +24,11 @@ successiva.
   quello della stessa fascia di PC del modello di chat). Finita la configurazione si cancella da sola;
   fino ad allora SKAI Manager non fa nulla.
 - **SKAI Manager** (`skai_manager.py`, **Alt + F9**, tutte le edizioni):
-  - **Modelli** — scarica un modello Qwen 2.5 (3B, 7B, 14B *consigliato*, 32B, 72B) o qualsiasi modello
+  - **Modelli**: scarica un modello Qwen 2.5 (3B, 7B, 14B *consigliato*, 32B, 72B) o qualsiasi modello
     cercato per nome nella libreria di Ollama, e rimuove i modelli. Ogni app Skorpion usa il modello
     installato con **più parametri**, quindi ne basta uno alla volta: SKAI Manager lo ricorda prima di ogni download.
-  - **Acceso / Spento** — ferma o avvia il servizio locale `ollama.service`.
-  - **PC remoto** — usa l'Ollama di un altro computer: `skai_remote.py`, avviato dal servizio utente
+  - **Acceso / Spento**: ferma o avvia il servizio locale `ollama.service`.
+  - **PC remoto**: usa l'Ollama di un altro computer: `skai_remote.py`, avviato dal servizio utente
     `skai-remote.service`, ascolta su `127.0.0.1:11434` e passa ogni connessione a quel computer, così
     tutte le app continuano a funzionare senza modifiche. L'indirizzo è salvato in `~/.config/skai/remote.json`.
   - Ogni volta che legge lo stato scrive in `~/.config/skorpion-suite/settings.json` il modello usato
