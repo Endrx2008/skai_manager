@@ -8,6 +8,10 @@ la procedura guidata che parte al primo avvio e SKAI Manager per tutto il resto.
 
 È già installato in `~/.launcher/`: non c'è nulla da scaricare e non esiste una release.
 
+La copia in una ISO è la versione pronta nel momento in cui è stata creata, quindi in questo
+repository possono esserci già aggiornamenti più recenti: arrivano in Skorpion OS con la versione
+successiva.
+
 - **Procedura guidata di SKAI** (`wizard.py`, tutte le edizioni) — parte al primo avvio. Installa Ollama
   (lo `install.sh` ufficiale, chiede la password di sudo), permette a Ollama di rispondere al browser e
   ai componenti aggiuntivi (`OLLAMA_ORIGINS=*`) e scarica il modello scelto tra le schede Qwen 2.5.

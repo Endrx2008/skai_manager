@@ -8,6 +8,9 @@ the setup wizard that runs at first boot, and SKAI Manager for everything after 
 
 Already installed in `~/.launcher/`: nothing to download, and there is no release.
 
+The copy in an ISO is the version that was ready when the ISO was built, so this repository may
+already have newer updates: they reach Skorpion OS with its next version.
+
 - **SKAI setup wizard** (`wizard.py`, every edition) — runs at first boot. It installs Ollama (official
   `install.sh`, asks for the sudo password), lets Ollama answer the browser and the add-ons
   (`OLLAMA_ORIGINS=*`) and downloads the model chosen from the Qwen 2.5 cards. The last card,
