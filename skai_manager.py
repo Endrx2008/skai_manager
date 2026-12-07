@@ -36,6 +36,7 @@ import grp
 import sys
 import json
 import html
+import difflib
 import time
 import shutil
 import socket
@@ -509,7 +510,57 @@ def search_library(query):
     r = requests.get(f"{LIBRARY_URL}/search?q={quote_plus(query)}", timeout=15,
                      headers={"User-Agent": "skai-manager"})
     r.raise_for_status()
-    page = r.text
+    return _parse_library(r.text)
+
+
+def library_index():
+    """Every model of the Ollama library (ollama.com/library, one page), for the suggestions
+    under the model name fields: [{"name", "desc", "sizes", "caps"}]."""
+    r = requests.get(f"{LIBRARY_URL}/library", timeout=20, headers={"User-Agent": "skai-manager"})
+    r.raise_for_status()
+    return _parse_library(r.text)
+
+
+def rank_models(index, text, n=8):
+    """The n entries of library_index() (names, and name:version) most similar to text, best
+    first: [(completion, entry)]. Exact, then beginning, then beginning of a part (after - . : /),
+    then contained, then letters in order, then close spelling."""
+    q = text.strip().lower()
+    if not q:
+        return []
+    scored = []
+    for entry in index:
+        name = entry["name"]
+        for cand in [name] + [f"{name}:{s}" for s in entry["sizes"]]:
+            c = cand.lower()
+            if c == q:
+                tier = 0
+            elif c.startswith(q):
+                tier = 1
+            elif any(part.startswith(q) for part in re.split(r"[-.:/_]", c)):
+                tier = 2
+            elif q in c:
+                tier = 3
+            elif _in_order(q, c):
+                tier = 4
+            elif difflib.SequenceMatcher(None, q, c[:len(q) + 2]).ratio() >= 0.6:
+                tier = 5
+            else:
+                continue
+            if ":" in cand and ":" not in q:
+                tier += 0.5          # a name before its versions, until the user writes ':'
+            scored.append((tier, len(cand), cand, entry))
+    scored.sort(key=lambda t: t[:3])
+    return [(cand, entry) for _t, _l, cand, entry in scored[:n]]
+
+
+def _in_order(q, c):
+    """The letters of q appear in c in the same order ('lma' in 'llama3.1')."""
+    it = iter(c)
+    return all(ch in it for ch in q)
+
+
+def _parse_library(page):
     results, seen = [], set()
     for m in re.finditer(r'<a href="/library/([\w.\-]+)"(.*?)</a>', page, re.S):
         name, block = m.group(1), m.group(2)
@@ -543,6 +594,15 @@ def manifest_size(name):
     data = r.json()
     layers = data.get("layers", [])
     return True, sum(int(l.get("size", 0)) for l in layers) or None
+
+
+def _lookup(name):
+    """manifest_size(), with a plain message when ollama.com can't be reached."""
+    try:
+        return manifest_size(name)
+    except requests.RequestException:
+        raise RuntimeError("No Internet connection: ollama.com can't be reached, so the model "
+                           "can't be checked or downloaded.")
 
 
 def free_space(path=MODELS_DIR):
@@ -994,6 +1054,87 @@ class Job(QtCore.QThread):
         self.done.emit(result)
 
 
+class ModelCompleter(QtCore.QObject):
+    """Search-engine style suggestions for a model name field (SKAI Manager and the setup wizard):
+    while the user types, a short list of the Ollama library models most similar to the text opens
+    under the field; the arrows or the mouse choose one, Enter or a click takes it (signal picked).
+    The library list is downloaded once, in the background, and shared by every field."""
+    picked = Signal(str)
+    index = None                 # library_index(), once downloaded
+    _job = None                  # the download (kept referenced while its thread runs)
+    _tried = 0.0                 # when the last download started (no retry storm when offline)
+
+    def __init__(self, edit, rows=8):
+        super().__init__(edit)
+        self.edit, self.rows = edit, rows
+        self.model = QtGui.QStandardItemModel(self)
+        self.completer = QtWidgets.QCompleter(self)
+        self.completer.setModel(self.model)
+        self.completer.setWidget(edit)
+        self.completer.setCompletionMode(QtWidgets.QCompleter.CompletionMode.UnfilteredPopupCompletion)
+        self.completer.setCompletionRole(Qt.ItemDataRole.UserRole)   # the model name, not the row text
+        self.completer.setMaxVisibleItems(rows)
+        self.completer.activated[str].connect(self._activated)
+        self.completer.highlighted[str].connect(edit.setText)        # arrows: the name goes in the field
+        edit.textEdited.connect(self._suggest)
+        self._enter = False      # the choice came with Enter: the field's own Enter then searches
+        self.completer.popup().installEventFilter(self)   # runs before QCompleter's own filter
+        self._load()
+
+    def eventFilter(self, obj, event):
+        if event.type() == QtCore.QEvent.Type.KeyPress and \
+                event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._enter = True
+        return False
+
+    def _load(self):
+        job = ModelCompleter._job
+        if ModelCompleter.index is None and (job is None or not job.isRunning()) \
+                and time.time() - ModelCompleter._tried > 60:
+            ModelCompleter._tried = time.time()
+            job = ModelCompleter._job = Job(lambda _job: library_index())
+            job.start()
+        if job is not None and job.isRunning():
+            job.done.connect(self._loaded)
+
+    @QtCore.Slot(object)
+    def _loaded(self, index):
+        ModelCompleter.index = index
+        if self.edit.hasFocus() and self.edit.text().strip():
+            self._suggest(self.edit.text())
+
+    def _suggest(self, text):
+        if ModelCompleter.index is None:
+            self._load()             # no list yet (offline?): the SEARCH button still works
+            return
+        found = rank_models(ModelCompleter.index, text, self.rows)
+        self.model.clear()
+        for cand, entry in found:
+            extra = ([" ".join(entry["sizes"])] if ":" not in cand and entry["sizes"] else []) \
+                + ([", ".join(entry["caps"])] if entry["caps"] else [])
+            item = QtGui.QStandardItem("   ·   ".join([cand] + extra))
+            item.setData(cand, Qt.ItemDataRole.UserRole)
+            self.model.appendRow(item)
+        popup = self.completer.popup()
+        if not found:
+            popup.hide()
+            return
+        c = PALETTES[skcommon.load_theme()]
+        popup.setStyleSheet(
+            f"QListView {{ background-color: {c['bg2']}; color: {c['text']}; font-family: {FONT}; "
+            f"font-size: 12px; border: 1px solid {c['accent']}; padding: 2px; }}"
+            f"QListView::item {{ padding: 5px 8px; }}"
+            f"QListView::item:selected {{ background-color: {c['accent']}; color: {c['on_accent']}; }}")
+        self.completer.complete()
+
+    def _activated(self, text):
+        self.edit.setText(text)
+        if self._enter:          # QCompleter passes Enter on to the field: returnPressed follows
+            self._enter = False
+            return
+        self.picked.emit(text)
+
+
 def stylesheet(theme):
     c = PALETTES[theme]
     return f"""
@@ -1208,7 +1349,6 @@ class SkaiManager(QtWidgets.QWidget):
         self.busy_job = None          # the one action running (download, remove …)
         self.side_jobs = set()        # searches, checks, refreshes
         self.remote_test = None       # (host, port, result) of the last good test
-        self.search_results = []
         self.resize(960, 760)
         self.setMinimumSize(780, 560)
         self._build()
@@ -1406,33 +1546,17 @@ class SkaiManager(QtWidgets.QWidget):
         lay.addWidget(label("FIND A MODEL BY NAME", "section"))
         lay.addWidget(label("Any model of the Ollama library (ollama.com/library), e.g. "
                             "llama3.2, mistral, gemma3, phi4, or an exact name such as "
-                            "qwen2.5:7b.", "small", wrap=True))
-        srow = QtWidgets.QHBoxLayout()
+                            "qwen2.5:7b (write ':' to see the versions). Pick a suggestion with the "
+                            "arrows or the mouse, then Enter downloads it.", "small", wrap=True))
         self.search_edit = QtWidgets.QLineEdit()
-        self.search_edit.setPlaceholderText("Model name…")
-        self.search_edit.returnPressed.connect(self.search)
-        srow.addWidget(self.search_edit, 1)
-        self.btn_search = button("SEARCH", "primary", self.search)
-        srow.addWidget(self.btn_search)
-        lay.addLayout(srow)
+        self.search_edit.setPlaceholderText("Model name…  (Enter to download it)")
+        self.search_edit.returnPressed.connect(self.download_by_name)
+        self.search_edit.textEdited.connect(lambda _t: QtCore.QTimer.singleShot(0, self._check_list))
+        self.suggest = ModelCompleter(self.search_edit)   # the suggestions are the only list
+        self.suggest.picked.connect(lambda _name: self.download_by_name())
+        lay.addWidget(self.search_edit)
         self.search_status = label("", "small", wrap=True)
         lay.addWidget(self.search_status)
-        self.results = QtWidgets.QListWidget()
-        self.results.setMinimumHeight(170)
-        self.results.setWordWrap(True)
-        self.results.currentRowChanged.connect(self._show_variants)
-        self.results.hide()
-        lay.addWidget(self.results)
-        self.variant_box = QtWidgets.QWidget()
-        vl = QtWidgets.QVBoxLayout(self.variant_box)
-        vl.setContentsMargins(0, 0, 0, 0)
-        self.variant_title = label("", "muted", wrap=True)
-        vl.addWidget(self.variant_title)
-        self.variant_row = QtWidgets.QHBoxLayout()
-        self.variant_row.setSpacing(6)
-        vl.addLayout(self.variant_row)
-        self.variant_box.hide()
-        lay.addWidget(self.variant_box)
         lay.addStretch()
         return self._scroll(page)
 
@@ -2058,7 +2182,7 @@ class SkaiManager(QtWidgets.QWidget):
             self.info("Download", f"{name} is a cloud model: it does not run on this "
                       "computer, so SKAI can't use it.")
             return
-        self.start_action(lambda job, n: manifest_size(n), name, title="Download",
+        self.start_action(lambda job, n: _lookup(n), name, title="Download",
                           done=lambda res, n=name: self._confirm_download(n, res))
         self.progress_label.setText(f"Looking up {name} on ollama.com…")
 
@@ -2067,7 +2191,7 @@ class SkaiManager(QtWidgets.QWidget):
         if exists is False:
             QtCore.QTimer.singleShot(0, lambda: self.warn(
                 "Model not found", f"Ollama has no downloadable model called “{name}”.\n\n"
-                "Check the name with Search. Some models of the library run only in "
+                "Check the name in the list of suggestions. Some models of the library run only in "
                 "Ollama's cloud and can't be downloaded."))
             return
         QtCore.QTimer.singleShot(0, lambda: self._decide_download(name, size))
@@ -2148,93 +2272,22 @@ class SkaiManager(QtWidgets.QWidget):
             self.start_action(job_delete, [name], title="Remove failed",
                               done=lambda _r, n=name: forget_model(n))
 
-    # ── models: search ─────────────────────────────────────────────────────
-    def search(self):
-        query = self.search_edit.text().strip()
-        if not query:
-            return
-        self.btn_search.setEnabled(False)
-        self.search_status.setText(f"Searching “{query}” on ollama.com…")
-        self.results.clear()
-        self.results.hide()
-        self.variant_box.hide()
+    # ── models: by name ────────────────────────────────────────────────────
+    def download_by_name(self):
+        name = self.search_edit.text().strip()
+        if name:
+            self.request_download(name)
 
-        def work(job, q):
-            exact = None
-            if re.fullmatch(r"[\w.\-/]+(:[\w.\-]+)?", q):
-                try:
-                    exists, size = manifest_size(q)
-                    if exists:
-                        exact = {"name": short_name(full_name(q)), "size": size}
-                except Exception:
-                    pass
-            base = q.split(":", 1)[0].split("/")[-1]
-            return exact, search_library(base)
-
-        self.start_side(work, query, done=self._got_results, failed=self._search_failed)
-
-    def _search_failed(self, msg):
-        self.btn_search.setEnabled(True)
-        self.search_status.setText(f"The search failed (is the Internet connection up?)\n{msg}")
-
-    def _got_results(self, res):
-        self.btn_search.setEnabled(True)
-        exact, found = res
-        self.search_results = []
-        if exact:
-            self.search_results.append({"name": exact["name"], "exact": True,
-                                        "size": exact["size"], "desc": "", "sizes": [],
-                                        "caps": []})
-        self.search_results += found
-        if not self.search_results:
-            self.search_status.setText("Ollama has no model with that name or a similar one.")
-            return
-        self.search_status.setText(f"{len(self.search_results)} result(s). Select one to see "
-                                   "its versions.")
-        for r in self.search_results:
-            if r.get("exact"):
-                text = f"{r['name']}   ·   exact match, {human_size(r['size'])}"
-            else:
-                extra = []
-                if r["sizes"]:
-                    extra.append(" ".join(r["sizes"]))
-                if r["caps"]:
-                    extra.append(", ".join(r["caps"]))
-                text = r["name"] + ("   ·   " + "   ·   ".join(extra) if extra else "")
-                if r["desc"]:
-                    text += "\n" + r["desc"]
-            item = QtWidgets.QListWidgetItem(text)
-            if not r.get("exact") and "embedding" in [c.lower() for c in r["caps"]]:
-                item.setToolTip("Embedding model: it can't chat; apps use it to search by meaning.")
-            self.results.addItem(item)
-        self.results.show()
-        self.results.setCurrentRow(0)
-
-    def _show_variants(self, row):
-        clear_layout(self.variant_row)
-        if row < 0 or row >= len(self.search_results):
-            self.variant_box.hide()
-            return
-        r = self.search_results[row]
-        if r.get("exact"):
-            tags = [r["name"]]
+    def _check_list(self):
+        """Says so when the suggestion list can't be shown (no Internet)."""
+        job = ModelCompleter._job
+        if self.search_edit.text().strip() and ModelCompleter.index is None:
+            if job is not None and job.isRunning():
+                QtCore.QTimer.singleShot(500, self._check_list)   # still downloading the list
+                return
+            self.search_status.setText("No Internet connection: the list of models can't be shown.")
         else:
-            tags = [f"{r['name']}:{s}" for s in r["sizes"]] or [r["name"]]
-        caps = [c.lower() for c in r.get("caps", [])]
-        title = f"Versions of {r['name']} (bigger = better answers, but more RAM and disk). " \
-                "Click one to download it."
-        if "embedding" in caps:
-            title = (f"{r['name']} is an embedding model: it can't chat; the apps that search by "
-                     "meaning can use it. Click a version to download it.")
-        self.variant_title.setText(title)
-        for t in tags:
-            b = button(t.split(":", 1)[1] if ":" in t and not r.get("exact") else t, "variant",
-                       lambda _=False, n=t: self.request_download(n))
-            b.setToolTip(f"Download {t}")
-            b.setEnabled(self._can_manage_models() and self.busy_job is None)
-            self.variant_row.addWidget(b)
-        self.variant_row.addStretch()
-        self.variant_box.show()
+            self.search_status.setText("")
 
     # ── setup tab ──────────────────────────────────────────────────────────
     @staticmethod
