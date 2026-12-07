@@ -45,7 +45,6 @@ import tempfile
 import pathlib
 import ipaddress
 import subprocess
-from urllib.parse import quote_plus
 
 import requests
 
@@ -502,15 +501,6 @@ def parse_endpoint(text):
 
 def endpoint_url(host, port):
     return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
-
-
-def search_library(query):
-    """Models of the Ollama library that match the query:
-    [{"name", "desc", "sizes", "caps"}]."""
-    r = requests.get(f"{LIBRARY_URL}/search?q={quote_plus(query)}", timeout=15,
-                     headers={"User-Agent": "skai-manager"})
-    r.raise_for_status()
-    return _parse_library(r.text)
 
 
 def library_index():
