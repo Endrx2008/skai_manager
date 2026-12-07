@@ -1323,7 +1323,8 @@ class SkaiManager(QtWidgets.QWidget):
         lay.addLayout(self.apps_box)
         lay.addWidget(note(
             "ⓘ  <b>Automatic</b> = the installed model with the most parameters, as before. "
-            "A change counts the next time the app uses SKAI. An app appears here once it is "
+            "A change counts the next time the app uses SKAI (browser extensions: after the browser "
+            "restarts). An app appears here once it is "
             "installed (some only after their first start). Get more models in the MODELS tab."))
         lay.addStretch()
         return self._scroll(page)

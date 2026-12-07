@@ -101,9 +101,10 @@ A Firefox extension can't read files in the home folder. When the descriptor has
 ```
 
 `skai_enabled` there is already the result of both switches. The extension reads it with
-`browser.storage.managed.get()` (no extra permission besides `storage`) each time a SKAI
-feature starts, and picks the model with the rules of section 3. If there is no such file
-(`get()` fails or returns nothing), it behaves as automatic with the AI on.
+`browser.storage.managed.get()` (no extra permission besides `storage`) and picks the model
+with the rules of section 3. If there is no such file (`get()` fails or returns nothing), it
+behaves as automatic with the AI on. Firefox reads the file once, when it starts (tested with
+Firefox ESR 140): a change made in SKAI Manager reaches the extension after a browser restart.
 
 A Thunderbird add-on with an experiment API can read `settings.json` directly from the
 experiment and does not need managed storage.
