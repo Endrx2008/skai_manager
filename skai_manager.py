@@ -13,6 +13,11 @@ does nothing).
   On / Off   stop or start the local Ollama service.
   Remote PC  use the Ollama of another computer instead of the local one
              (skai_remote.py forwards 127.0.0.1:11434 to it).
+  Setup      install, remove or replace what the setup wizard installs:
+             Ollama, the embedding model, the SKAI_ Memory access (group
+             'skai') and the memory link of SKAI for Firefox (skaifox-memory).
+             So everything stays manageable after the wizard deleted itself,
+             also when there was no Internet during the wizard.
 
 Every Skorpion app uses the installed model with the MOST PARAMETERS, so
 one model at a time is enough: the app warns about that before every download.
@@ -22,12 +27,15 @@ a removal or a remote PC."""
 
 import os
 import re
+import grp
 import sys
 import json
 import html
 import time
 import shutil
 import socket
+import getpass
+import tempfile
 import pathlib
 import ipaddress
 import subprocess
@@ -63,6 +71,36 @@ SUITE_SETTINGS_FILE = CONFIG_HOME / "skorpion-suite" / "settings.json"  # Ollama
 SUITE_OLLAMA_HOST = f"http://localhost:{OLLAMA_PORT}"
 
 LIBRARY_URL = "https://ollama.com"
+OLLAMA_INSTALL_URL = "https://ollama.com/install.sh"
+# Written by the setup wizard (and by Setup → Ollama → install): CORS for the Firefox extension,
+# only this computer, the models folder SKAI Manager reads
+OLLAMA_DROPIN_DIR = "/etc/systemd/system/ollama.service.d"
+OLLAMA_DROPIN = f"{OLLAMA_DROPIN_DIR}/skorpion-env.conf"
+OLLAMA_DROPIN_TEXT = (
+    "[Service]\n"
+    'Environment="OLLAMA_ORIGINS=*"\n'
+    f"Environment=OLLAMA_HOST=127.0.0.1:{OLLAMA_PORT}\n"
+    "Environment=OLLAMA_MODELS=/usr/share/ollama/.ollama/models\n"
+)
+# What Ollama's install.sh puts on the system (removed by Setup → Ollama → uninstall)
+OLLAMA_FILES = ["/usr/local/bin/ollama", "/usr/bin/ollama", "/etc/systemd/system/ollama.service",
+                "/etc/systemd/system/default.target.wants/ollama.service"]
+OLLAMA_DIRS = ["/usr/local/lib/ollama", "/usr/lib/ollama", OLLAMA_DROPIN_DIR]
+OLLAMA_HOME = "/usr/share/ollama"   # user 'ollama' and the downloaded models
+
+SKAI_GROUP = "skai"                 # created by sk_notes; its members' apps may write SKAI_ Memory
+SKAIFOX_PACKAGE = "skaifox-memory"  # SKAI_ Memory host of SKAI for Firefox
+SKAIFOX_RELEASE_API = "https://api.github.com/repos/Endrx2008/skaifox/releases/latest"
+SKAIFOX_DEB = re.compile(r"skaifox-memory_[\w.~+-]+_all\.deb")
+
+# The embedding models of the wizard's add-on page (same order and texts)
+EMBED_MODELS = [
+    ("all-minilm", "all-MiniLM  ·  23M  ·  ~46 MB  ·  light, English only"),
+    ("nomic-embed-text", "Nomic Embed Text  ·  137M  ·  ~274 MB  ·  balanced, best in English"),
+    ("embeddinggemma", "EmbeddingGemma  ·  300M  ·  ~620 MB  ·  recommended, multilingual"),
+    ("mxbai-embed-large", "mxbai Embed Large  ·  335M  ·  ~670 MB  ·  advanced, English"),
+    ("bge-m3", "BGE-M3  ·  567M  ·  ~1.2 GB  ·  maximum quality, multilingual"),
+]
 REGISTRY_URL = "https://registry.ollama.ai/v2"
 
 # Same family and texts as the SKAI setup wizard:
@@ -234,6 +272,40 @@ def write_suite_settings(models):
     return model
 
 
+def ollama_cli_version():
+    """Version of the installed ollama program ('' when missing), also while the service is off."""
+    if not shutil.which("ollama"):
+        return ""
+    rc, out = run(["ollama", "--version"], timeout=10)
+    m = re.search(r"(\d+\.\d+[\w.+-]*)\s*$", out.splitlines()[-1] if out else "")
+    return m.group(1) if m else ""
+
+
+def group_state():
+    """SKAI_ Memory access: {'exists': group 'skai' is there (sk_notes installed),
+    'member': the user is in it, 'session': this login already counts it}."""
+    user = getpass.getuser()
+    try:
+        g = grp.getgrnam(SKAI_GROUP)
+    except KeyError:
+        return {"exists": False, "member": False, "session": False}
+    return {"exists": True, "member": user in g.gr_mem, "session": g.gr_gid in os.getgroups()}
+
+
+def skaifox_state():
+    """SKAI_ Memory host of SKAI for Firefox: {'version': installed version or '',
+    'firefox': Firefox is installed, 'apt': this system installs .deb packages}."""
+    rc, out = run(["dpkg-query", "-W", "-f=${Status}|${Version}", SKAIFOX_PACKAGE], timeout=10)
+    version = ""
+    if rc == 0 and "|" in out:
+        status, v = out.rsplit("|", 1)
+        version = v.strip() if status.strip().endswith("installed") and \
+            "not-installed" not in status else ""
+    return {"version": version,
+            "firefox": bool(shutil.which("firefox") or shutil.which("firefox-esr")),
+            "apt": bool(shutil.which("apt-get") and shutil.which("dpkg-query"))}
+
+
 def read_state():
     """Everything the window shows, read in one go (worker thread)."""
     st = {
@@ -242,6 +314,9 @@ def read_state():
         "remote_cfg": load_remote(),
         "remote_on": remote_running(),
         "api": False, "version": None, "models": [], "error": "",
+        "cli_version": ollama_cli_version(),
+        "group": group_state(),
+        "skaifox": skaifox_state(),
     }
     st["active"] = st["unit"] and ollama_active()
     st["enabled"] = st["unit"] and ollama_enabled()
@@ -563,6 +638,191 @@ def job_disconnect(job, password):
     return True
 
 
+# ── jobs of the Setup tab: what the setup wizard installs ─────────────────
+
+def run_stream(job, argv, password=None, timeout=1800):
+    """Runs argv (with sudo when password is not None or sudo needs none), passing every output
+    line to job.report. Returns (exit code, last lines of output)."""
+    if argv[0] == "sudo":
+        argv = ["sudo", "-n", *argv[1:]] if password is None else ["sudo", "-S", "-p", "", *argv[1:]]
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdin=subprocess.PIPE, text=True, bufsize=1)
+    if password is not None:
+        proc.stdin.write(password + "\n")
+    proc.stdin.close()
+    tail, end = [], time.time() + timeout
+    for raw in proc.stdout:
+        # install.sh draws its progress bar with \r: keep the last piece
+        line = raw.rstrip("\n").split("\r")[-1].strip()
+        if not line:
+            continue
+        tail = (tail + [line])[-12:]
+        pct = re.search(r"(\d{1,3}(?:\.\d)?)%", line)
+        job.report(min(100, int(float(pct.group(1)))) if pct else None, line[:160])
+        if time.time() > end:
+            proc.kill()
+            return 124, "\n".join(tail + ["(timed out)"])
+    proc.wait()
+    return proc.returncode, "\n".join(tail)
+
+
+def sudo_write(password, path, text, mode="644"):
+    fd, tmp = tempfile.mkstemp(prefix="skai-manager-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        return run_sudo(password, "install", "-D", "-m", mode, tmp, path)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def job_install_ollama(job, password):
+    """Same steps as the setup wizard: Ollama's install.sh (also updates/replaces an installed
+    Ollama), the Skorpion systemd drop-in, the service on. The models already downloaded stay."""
+    job.report(None, "Downloading Ollama's install script…")
+    try:
+        r = requests.get(OLLAMA_INSTALL_URL, timeout=30)
+        r.raise_for_status()
+    except Exception as e:
+        raise RuntimeError(f"Could not download {OLLAMA_INSTALL_URL}: check the Internet "
+                           f"connection and try again.\n\n{e}")
+    fd, script = tempfile.mkstemp(prefix="ollama-install-", suffix=".sh")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(r.text)
+        os.chmod(script, 0o755)
+        job.report(None, "Installing Ollama (this downloads about 1-2 GB)…")
+        rc, out = run_stream(job, ["sudo", "sh", script], password)
+        if rc != 0:
+            raise RuntimeError(f"Ollama's install script failed (exit {rc}):\n{out}")
+    finally:
+        try:
+            os.remove(script)
+        except OSError:
+            pass
+    job.report(None, "Configuring the Ollama service…")
+    run_sudo(password, "rm", "-f", f"{OLLAMA_DROPIN_DIR}/override.conf")  # the installer's, all comments
+    rc, out = sudo_write(password, OLLAMA_DROPIN, OLLAMA_DROPIN_TEXT)
+    if rc != 0:
+        raise RuntimeError(f"Could not write {OLLAMA_DROPIN}:\n{out}")
+    run_sudo(password, "mkdir", "-p", MODELS_DIR)
+    run_sudo(password, "chown", "-R", "ollama:ollama", f"{OLLAMA_HOME}/.ollama")
+    run_sudo(password, "systemctl", "daemon-reload")
+    rc, out = run_sudo(password, "systemctl", "enable", "--now", OLLAMA_UNIT)
+    if rc != 0:
+        raise RuntimeError(f"Ollama is installed, but its service did not start:\n{out}")
+    job.report(None, "Waiting for Ollama…")
+    if not wait_for(api_up, 60):
+        raise RuntimeError("Ollama is installed but does not answer yet. Wait a little and "
+                           "press Refresh.")
+    return True
+
+
+def job_uninstall_ollama(job, password, delete_models):
+    """Removes Ollama as installed by its install.sh. With delete_models also the downloaded
+    models and the user 'ollama' (/usr/share/ollama)."""
+    job.report(None, "Stopping Ollama…")
+    if ollama_unit_exists():
+        run_sudo(password, "systemctl", "disable", "--now", OLLAMA_UNIT)
+    for pid in user_ollama_pids():
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    job.report(None, "Removing the Ollama files…")
+    rc, out = run_sudo(password, "rm", "-rf", "--", *OLLAMA_FILES, *OLLAMA_DIRS)
+    if rc != 0:
+        raise RuntimeError(f"Could not remove the Ollama files:\n{out}")
+    if delete_models:
+        job.report(None, "Removing the downloaded models…")
+        run_sudo(password, "rm", "-rf", "--", OLLAMA_HOME)
+        run_sudo(password, "userdel", "ollama")
+        run_sudo(password, "groupdel", "ollama")
+    run_sudo(password, "systemctl", "daemon-reload")
+    try:
+        write_suite_settings([])  # no model: the apps show "AI unavailable"
+    except Exception:
+        pass
+    if shutil.which("ollama"):
+        raise RuntimeError(f"An ollama program is still at {shutil.which('ollama')}: it was not "
+                           "installed by Ollama's install script, remove it with its package manager.")
+    return True
+
+
+def job_group(job, password, join):
+    user = getpass.getuser()
+    job.report(None, ("Adding " if join else "Removing ") + user
+               + (" to" if join else " from") + f" the group '{SKAI_GROUP}'…")
+    argv = ["usermod", "-aG", SKAI_GROUP, user] if join else ["gpasswd", "-d", user, SKAI_GROUP]
+    rc, out = run_sudo(password, *argv)
+    if rc != 0:
+        raise RuntimeError(f"{' '.join(argv[:2])} failed:\n{out}")
+    return join
+
+
+def job_skaifox_install(job, password, deb_path=None):
+    """Installs (or replaces) skaifox-memory: from the latest skaifox release, or from a .deb
+    file chosen by the user (no Internet needed)."""
+    tmp = None
+    try:
+        if not deb_path:
+            job.report(None, "Reading the latest skaifox release…")
+            try:
+                r = requests.get(SKAIFOX_RELEASE_API, timeout=20,
+                                 headers={"Accept": "application/vnd.github+json"})
+                r.raise_for_status()
+                url = next(a["browser_download_url"] for a in r.json().get("assets", [])
+                           if SKAIFOX_DEB.fullmatch(a.get("name", "")))
+            except StopIteration:
+                raise RuntimeError("The latest skaifox release has no skaifox-memory package.")
+            except Exception as e:
+                raise RuntimeError("Could not read the skaifox release: check the Internet "
+                                   f"connection, or install from a file.\n\n{e}")
+            job.report(None, "Downloading skaifox-memory…")
+            fd, tmp = tempfile.mkstemp(prefix="skaifox-memory-", suffix="_all.deb")
+            with os.fdopen(fd, "wb") as f, requests.get(url, timeout=60, stream=True) as d:
+                d.raise_for_status()
+                for chunk in d.iter_content(65536):
+                    f.write(chunk)
+            deb_path = tmp
+        elif not SKAIFOX_DEB.fullmatch(os.path.basename(deb_path)):
+            raise RuntimeError(f"{os.path.basename(deb_path)} is not a skaifox-memory package "
+                               "(skaifox-memory_<version>_all.deb).")
+        # apt reads the file as the user _apt: a copy in /tmp everybody can read
+        fd, staged = tempfile.mkstemp(prefix="skaifox-memory-", suffix="_all.deb", dir="/tmp")
+        os.close(fd)
+        shutil.copyfile(deb_path, staged)
+        os.chmod(staged, 0o644)
+        try:
+            job.report(None, "Installing skaifox-memory…")
+            rc, out = run_stream(job, ["sudo", "env", "DEBIAN_FRONTEND=noninteractive",
+                                       "apt-get", "install", "-y", "--reinstall", staged], password)
+        finally:
+            os.remove(staged)
+        if rc != 0:
+            raise RuntimeError(f"apt-get install failed (exit {rc}):\n{out}")
+        return True
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def job_skaifox_remove(job, password):
+    job.report(None, "Removing skaifox-memory…")
+    rc, out = run_stream(job, ["sudo", "env", "DEBIAN_FRONTEND=noninteractive",
+                               "apt-get", "remove", "-y", SKAIFOX_PACKAGE], password)
+    if rc != 0:
+        raise RuntimeError(f"apt-get remove failed (exit {rc}):\n{out}")
+    return True
+
+
 # ──────────────────────────────────────────────────────────────────────────
 # QT PLUMBING
 # ──────────────────────────────────────────────────────────────────────────
@@ -671,6 +931,13 @@ QFrame#card[off="true"] QLabel#modelName, QFrame#card[off="true"] QLabel#small {
 QLineEdit {{ background-color: {c['bg2']}; color: {c['text']}; border: 1px solid {c['border']};
     border-radius: 4px; padding: 8px 12px; font-size: 13px; selection-background-color: {c['accent']}; }}
 QLineEdit:focus {{ border-color: {c['accent']}; }}
+QComboBox {{ background-color: {c['bg']}; color: {c['text']}; border: 1px solid {c['border']};
+    border-radius: 4px; padding: 6px 10px; }}
+QComboBox:hover, QComboBox:focus {{ border-color: {c['accent']}; }}
+QComboBox:disabled {{ color: {c['dim']}; }}
+QComboBox QAbstractItemView {{ background-color: {c['bg2']}; color: {c['text']};
+    border: 1px solid {c['border']}; selection-background-color: {c['select']}; selection-color: {c['text']}; }}
+QFrame#row QComboBox {{ background-color: {c['bg']}; border: 1px solid {c['border']}; }}
 QListWidget {{ background-color: {c['bg2']}; border: 1px solid {c['border']}; border-radius: 4px;
     padding: 4px; outline: none; }}
 QListWidget::item {{ padding: 6px 8px; border-radius: 3px; }}
@@ -816,6 +1083,8 @@ class SkaiManager(QtWidgets.QWidget):
         self.setMinimumSize(780, 560)
         self._build()
         self._apply_theme()
+        # the theme switched in another SKAI app (launcher, guide …) changes here at once
+        self._theme_watch = skcommon.watch_theme(self, self.follow_theme)
         self.refresh()
 
     # ── layout ─────────────────────────────────────────────────────────────
@@ -849,6 +1118,8 @@ class SkaiManager(QtWidgets.QWidget):
         self.tabs.addTab(self._models_tab(), "MODELS")
         self.tabs.addTab(self._service_tab(), "ON / OFF")
         self.tabs.addTab(self._remote_tab(), "REMOTE PC")
+        self.setup_index = self.tabs.addTab(self._setup_tab(), "SETUP")
+        self._setup_shown = False     # opened by itself once when Ollama is missing
         root.addWidget(self.tabs, 1)
 
         # progress of the running action
@@ -1037,6 +1308,124 @@ class SkaiManager(QtWidgets.QWidget):
         lay.addStretch()
         return self._scroll(page)
 
+    def _setup_row(self, lay, title, text):
+        """A component of the Setup tab: name, state, explanation, a row for its buttons."""
+        f = QtWidgets.QFrame()
+        f.setObjectName("row")
+        fl = QtWidgets.QVBoxLayout(f)
+        fl.setContentsMargins(16, 12, 14, 12)
+        fl.setSpacing(6)
+        top = QtWidgets.QHBoxLayout()
+        top.addWidget(label(title, "modelName"))
+        top.addStretch()
+        state = label("…", "statValue")
+        top.addWidget(state)
+        fl.addLayout(top)
+        fl.addWidget(label(text, "small", wrap=True))
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.setSpacing(8)
+        fl.addLayout(buttons)
+        f.state_label = state
+        f.buttons = buttons
+        lay.addWidget(f)
+        return f
+
+    @staticmethod
+    def _setup_button(row, text, obj, slot, tip):
+        b = button(text, obj, slot)
+        b.setObjectName(obj)
+        b.setToolTip(tip)
+        b.setProperty("setup", True)
+        row.buttons.addWidget(b)
+        return b
+
+    def _setup_tab(self):
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(4, 14, 12, 8)
+        lay.setSpacing(10)
+        lay.addWidget(label("WHAT THE SKAI SETUP WIZARD INSTALLS", "section"))
+        lay.addWidget(note(
+            "The setup wizard runs once, at the first login, and then deletes itself. Everything it "
+            "installs can be installed, replaced or removed here at any time: also when you skipped "
+            "the wizard or had no Internet connection then. Installing and replacing need Internet; "
+            "removing does not."))
+
+        self.row_ollama = self._setup_row(
+            lay, "Ollama  ·  the local AI engine",
+            "Runs the AI models on this computer for every Skorpion app. Install also sets the "
+            "Skorpion service options (only this computer can reach it, Firefox extension allowed). "
+            "Replace downloads the latest version over the installed one: the models stay.")
+        self.btn_ollama_install = self._setup_button(
+            self.row_ollama, "INSTALL", "primary", self.install_ollama,
+            "Download Ollama from ollama.com and install it (needs Internet and your password)")
+        self.btn_ollama_uninstall = self._setup_button(
+            self.row_ollama, "UNINSTALL", "danger", self.uninstall_ollama,
+            "Remove Ollama from this computer (you choose whether the models go too)")
+        self.row_ollama.buttons.addStretch()
+
+        self.row_model = self._setup_row(
+            lay, "Chat model",
+            "The model the SKAI features use (always the installed one with the most "
+            "parameters). Download or remove models in the MODELS tab.")
+        self._setup_button(self.row_model, "OPEN THE MODELS TAB", "secondary",
+                           lambda: self.tabs.setCurrentIndex(0), "Go to the MODELS tab")
+        self.row_model.buttons.addStretch()
+
+        self.row_embed = self._setup_row(
+            lay, "Embedding model  ·  add-on",
+            "Lets SKAI search your notes by meaning, not only by their words (sk_notes: "
+            "\"meeting\" also finds \"appointment\"). The wizard offers it after the chat model.")
+        self.embed_combo = QtWidgets.QComboBox()
+        for tag, text in EMBED_MODELS:
+            self.embed_combo.addItem(text, tag)
+        self.embed_combo.setCurrentIndex(2)
+        self.embed_combo.currentIndexChanged.connect(lambda _i: self._fill_setup(self.state)
+                                                     if self.state else None)
+        self.row_embed.buttons.addWidget(self.embed_combo, 1)
+        self.btn_embed_get = self._setup_button(
+            self.row_embed, "DOWNLOAD", "primary", self.download_embedding,
+            "Download the embedding model chosen in the list")
+        self.btn_embed_remove = self._setup_button(
+            self.row_embed, "REMOVE", "danger", self.remove_embedding,
+            "Delete the embedding model chosen in the list from disk")
+
+        self.row_group = self._setup_row(
+            lay, "SKAI_ Memory access",
+            "SKAI_ Memory is the memory the SKAI apps share (installed with sk_notes). Only the "
+            f"members of the group '{SKAI_GROUP}' may write it; a change counts from the next login.")
+        self.btn_group = self._setup_button(
+            self.row_group, "", "primary", self.toggle_group,
+            f"Add yourself to, or remove yourself from, the group '{SKAI_GROUP}'")
+        self.row_group.buttons.addStretch()
+
+        self.row_fox = self._setup_row(
+            lay, "Memory link of SKAI for Firefox  ·  skaifox-memory",
+            "A small helper program that lets the SKAI extension of Firefox read and write SKAI_ "
+            "Memory. Install and Replace take the newest one from the skaifox release on GitHub; "
+            "From a file installs a skaifox-memory_<version>_all.deb you already have (no Internet). "
+            "Restart Firefox afterwards.")
+        self.btn_fox_install = self._setup_button(
+            self.row_fox, "INSTALL", "primary", lambda: self.install_skaifox(False),
+            "Download skaifox-memory from the latest skaifox release and install it")
+        self.btn_fox_file = self._setup_button(
+            self.row_fox, "FROM A FILE…", "secondary", lambda: self.install_skaifox(True),
+            "Install a skaifox-memory .deb file from this computer")
+        self.btn_fox_remove = self._setup_button(
+            self.row_fox, "REMOVE", "danger", self.remove_skaifox,
+            "Uninstall skaifox-memory")
+        self.row_fox.buttons.addStretch()
+
+        self.row_remote = self._setup_row(
+            lay, "Ollama of another PC",
+            "Instead of Ollama on this computer, SKAI can use the one of another computer of your "
+            "network (the wizard's \"Ollama of another PC\" card).")
+        self._setup_button(self.row_remote, "OPEN THE REMOTE PC TAB", "secondary",
+                           lambda: self.tabs.setCurrentIndex(2), "Go to the REMOTE PC tab")
+        self.row_remote.buttons.addStretch()
+        lay.addStretch()
+        return self._scroll(page)
+
     # ── theme ──────────────────────────────────────────────────────────────
     def _apply_theme(self):
         QtWidgets.QApplication.instance().setStyleSheet(stylesheet(self.theme))
@@ -1046,6 +1435,11 @@ class SkaiManager(QtWidgets.QWidget):
         self.theme = "light" if self.theme == "dark" else "dark"
         skcommon.save_theme(self.theme)
         self._apply_theme()
+
+    def follow_theme(self, theme):
+        if theme != self.theme:
+            self.theme = theme
+            self._apply_theme()
 
     # ── jobs ───────────────────────────────────────────────────────────────
     def start_side(self, fn, *args, done=None, failed=None):
@@ -1175,7 +1569,12 @@ class SkaiManager(QtWidgets.QWidget):
         self._fill_cards(st)
         self._fill_service(st)
         self._fill_remote(st)
+        self._fill_setup(st)
         self._update_enabled()
+        if not self._setup_shown:
+            self._setup_shown = True
+            if not st["installed"] and not st["remote_on"]:
+                self.tabs.setCurrentIndex(self.setup_index)  # nothing to manage before Ollama
 
     def _can_manage_models(self):
         st = self.state
@@ -1203,6 +1602,7 @@ class SkaiManager(QtWidgets.QWidget):
         self.btn_connect.setEnabled(idle and self.remote_test is not None)
         self.btn_disconnect.setVisible(linked)
         self.btn_disconnect.setEnabled(idle)
+        self._enable_setup(st, idle)
 
     def _fill_installed(self, st, best):
         clear_layout(self.installed_box)
@@ -1217,8 +1617,8 @@ class SkaiManager(QtWidgets.QWidget):
                        "disconnect in the Remote PC tab.")
             elif not st["installed"]:
                 msg = ("Ollama is not installed on this computer (the SKAI setup was skipped), "
-                       "so models can't be downloaded here. You can still use the AI of "
-                       "another computer: see the Remote PC tab.")
+                       "so models can't be downloaded here. Install it in the SETUP tab, or use "
+                       "the AI of another computer: see the Remote PC tab.")
             else:
                 msg = "Ollama is off. Turn it on in the ON / OFF tab to see and manage the models."
             self.installed_box.addWidget(label(msg, "muted", wrap=True))
@@ -1285,7 +1685,7 @@ class SkaiManager(QtWidgets.QWidget):
             tone = "off"
             self.service_text.setText(
                 "Ollama is not installed on this computer: the SKAI setup was skipped. "
-                "You can still use the AI of another computer (Remote PC tab).")
+                "Install it in the SETUP tab, or use the AI of another computer (Remote PC tab).")
             self.btn_service.setText("TURN ON")
         elif st["api"]:
             self.service_state.setText("ON")
@@ -1574,6 +1974,234 @@ class SkaiManager(QtWidgets.QWidget):
         self.variant_row.addStretch()
         self.variant_box.show()
 
+    # ── setup tab ──────────────────────────────────────────────────────────
+    @staticmethod
+    def _tone(lbl, text, tone):
+        lbl.setText(text)
+        lbl.setProperty("tone", tone)
+        repolish(lbl)
+
+    def _embed_installed(self, st):
+        names = {m["name"] for m in st.get("models", [])} if not st.get("remote_on") else set()
+        return full_name(self.embed_combo.currentData()) in names
+
+    def _fill_setup(self, st):
+        if not st:
+            return
+        if st["remote_on"]:
+            self._tone(self.row_ollama.state_label, "OFF  ·  USING ANOTHER PC", "remote")
+        elif st["installed"]:
+            v = st["version"] or st["cli_version"]
+            self._tone(self.row_ollama.state_label,
+                       "INSTALLED" + (f"  v{v}" if v else "") + ("" if st["api"] else "  ·  OFF"),
+                       "ok" if st["api"] else "off")
+        else:
+            self._tone(self.row_ollama.state_label, "NOT INSTALLED", "off")
+        self.btn_ollama_install.setText("REPLACE  ·  LATEST VERSION" if st["installed"] else "INSTALL")
+        self.btn_ollama_uninstall.setVisible(st["installed"])
+
+        best = best_model(st["models"])
+        if st["remote_on"]:
+            self._tone(self.row_model.state_label,
+                       short_name(best["name"]) + "  ·  ON THE OTHER PC" if best else "ON THE OTHER PC",
+                       "remote")
+        elif best:
+            self._tone(self.row_model.state_label, short_name(best["name"]), "ok")
+        else:
+            self._tone(self.row_model.state_label,
+                       "NONE" if st["api"] else "—", "off" if st["api"] else "")
+
+        installed = self._embed_installed(st)
+        embeds = [short_name(m["name"]) for m in st["models"]
+                  if any(full_name(t) == m["name"] for t, _ in EMBED_MODELS)] if not st["remote_on"] else []
+        self._tone(self.row_embed.state_label,
+                   ", ".join(embeds) if embeds else ("NONE" if st["api"] else "—"),
+                   "ok" if embeds else ("off" if st["api"] else ""))
+        self.btn_embed_get.setVisible(not installed)
+        self.btn_embed_remove.setVisible(installed)
+
+        g = st["group"]
+        if not g["exists"]:
+            self._tone(self.row_group.state_label, "SK_NOTES NOT INSTALLED", "off")
+        elif g["member"] and g["session"]:
+            self._tone(self.row_group.state_label, "ALLOWED", "ok")
+        elif g["member"]:
+            self._tone(self.row_group.state_label, "ALLOWED FROM THE NEXT LOGIN", "ok")
+        elif g["session"]:
+            self._tone(self.row_group.state_label, "REMOVED  ·  UNTIL THE NEXT LOGIN STILL ALLOWED", "off")
+        else:
+            self._tone(self.row_group.state_label, "NOT ALLOWED", "off")
+        self.btn_group.setText("REMOVE MY ACCESS" if g["member"] else "ALLOW ME")
+        self.btn_group.setObjectName("danger" if g["member"] else "primary")
+        repolish(self.btn_group)
+        self.btn_group.setVisible(g["exists"])
+
+        fox = st["skaifox"]
+        if not fox["apt"]:
+            self._tone(self.row_fox.state_label, "NOT AVAILABLE HERE (NO APT)", "off")
+        elif fox["version"]:
+            self._tone(self.row_fox.state_label, f"INSTALLED  v{fox['version']}", "ok")
+        elif not fox["firefox"]:
+            self._tone(self.row_fox.state_label, "FIREFOX NOT INSTALLED", "off")
+        else:
+            self._tone(self.row_fox.state_label, "NOT INSTALLED", "off")
+        self.btn_fox_install.setText("REPLACE  ·  LATEST" if fox["version"] else "INSTALL")
+        self.btn_fox_remove.setVisible(bool(fox["version"]))
+        for b in (self.btn_fox_install, self.btn_fox_file):
+            b.setVisible(fox["apt"])
+
+        cfg = st["remote_cfg"]
+        if st["remote_on"]:
+            self._tone(self.row_remote.state_label, f"IN USE  ·  {cfg.get('host')}", "remote")
+        else:
+            self._tone(self.row_remote.state_label, "NOT IN USE", "")
+
+    def _enable_setup(self, st, idle):
+        remote = st.get("remote_on", False)
+        self.btn_ollama_install.setEnabled(idle and not remote)
+        self.btn_ollama_uninstall.setEnabled(idle and not remote)
+        models_ok = self._can_manage_models() and idle
+        self.embed_combo.setEnabled(idle)
+        self.btn_embed_get.setEnabled(models_ok)
+        self.btn_embed_remove.setEnabled(models_ok)
+        self.btn_group.setEnabled(idle)
+        for b in (self.btn_fox_install, self.btn_fox_file, self.btn_fox_remove):
+            b.setEnabled(idle)
+        if remote:
+            tip = "Disabled while this computer uses the AI of another one (REMOTE PC tab)."
+            self.btn_ollama_install.setToolTip(tip)
+            self.btn_ollama_uninstall.setToolTip(tip)
+
+    def _setup_password(self, what):
+        return self.ask_password(f"Root permissions are needed to {what}.")
+
+    def install_ollama(self):
+        st = self.state
+        if self.busy_job or not st or st["remote_on"]:
+            return
+        replace = st["installed"]
+        if self.choose(
+                "Replace Ollama" if replace else "Install Ollama",
+                ("Download the latest Ollama from ollama.com and install it over the one you have?"
+                 "<br><br>The downloaded models stay." if replace else
+                 "Download Ollama from ollama.com and install it?<br><br>It needs an Internet "
+                 "connection and about 1-2 GB. Then download a model in the MODELS tab."),
+                [("Replace" if replace else "Install", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
+                 ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
+            return
+        password = self._setup_password("install Ollama")
+        if password is False:
+            return
+        self.start_action(job_install_ollama, password, done=lambda _r: self._after_ollama(replace),
+                          title="Could not install Ollama")
+
+    def _after_ollama(self, replace):
+        if not replace:
+            self.info("Ollama installed",
+                      "Ollama is installed and running. Now download a model in the MODELS tab: "
+                      "the SKAI features work once a model is there.")
+            self.tabs.setCurrentIndex(0)
+
+    def uninstall_ollama(self):
+        st = self.state
+        if self.busy_job or not st or st["remote_on"] or not st["installed"]:
+            return
+        n = len(st["models"])
+        choice = self.choose(
+            "Uninstall Ollama",
+            "Remove Ollama from this computer?<br><br>Without it the SKAI features of the Skorpion "
+            "apps stop working (unless you use another PC, REMOTE PC tab). You can install it again "
+            "here.<br><br><b>Keep the models</b>: they stay on disk and work again after a new "
+            "install.<br><b>Remove the models too</b>: frees their disk space"
+            + (f" ({n} model{'s' if n != 1 else ''})" if st["api"] else "") + ".",
+            [("Uninstall, remove the models too", QtWidgets.QMessageBox.ButtonRole.DestructiveRole),
+             ("Uninstall, keep the models", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
+             ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)],
+            icon=QtWidgets.QMessageBox.Icon.Warning)
+        if choice not in (0, 1):
+            return
+        password = self._setup_password("uninstall Ollama")
+        if password is False:
+            return
+        self.start_action(job_uninstall_ollama, password, choice == 0,
+                          title="Could not uninstall Ollama")
+
+    def download_embedding(self):
+        if self.busy_job or not self._can_manage_models():
+            return
+        tag = self.embed_combo.currentData()
+        self.start_action(job_pull, tag, cancellable=True, title=f"Could not download {tag}")
+
+    def remove_embedding(self):
+        if self.busy_job or not self._can_manage_models():
+            return
+        name = full_name(self.embed_combo.currentData())
+        if self.choose("Remove the embedding model",
+                       f"Delete <b>{html.escape(short_name(name))}</b> from disk?<br><br>SKAI then "
+                       "searches your notes by their words only, until you download one again.",
+                       [("Remove", QtWidgets.QMessageBox.ButtonRole.DestructiveRole),
+                        ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
+            return
+        self.start_action(job_delete, [name], title=f"Could not remove {name}")
+
+    def toggle_group(self):
+        st = self.state
+        if self.busy_job or not st or not st["group"]["exists"]:
+            return
+        join = not st["group"]["member"]
+        if not join and self.choose(
+                "Remove SKAI_ Memory access",
+                "Remove yourself from the group 'skai'?<br><br>From the next login the SKAI apps "
+                "can no longer write SKAI_ Memory (they can still read it).",
+                [("Remove", QtWidgets.QMessageBox.ButtonRole.DestructiveRole),
+                 ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
+            return
+        password = self._setup_password("change the groups of your account")
+        if password is False:
+            return
+        self.start_action(job_group, password, join, done=self._after_group,
+                          title="Could not change the SKAI_ Memory access")
+
+    def _after_group(self, joined):
+        self.info("SKAI_ Memory access",
+                  ("You are in the group 'skai'. " if joined else "You left the group 'skai'. ")
+                  + "Log out and log back in: the change counts from the next login.")
+
+    def install_skaifox(self, from_file):
+        st = self.state
+        if self.busy_job or not st or not st["skaifox"]["apt"]:
+            return
+        path = None
+        if from_file:
+            path, _f = QtWidgets.QFileDialog.getOpenFileName(
+                self, "Choose the skaifox-memory package", str(pathlib.Path.home()),
+                "skaifox-memory package (skaifox-memory_*_all.deb)")
+            if not path:
+                return
+        password = self._setup_password("install skaifox-memory")
+        if password is False:
+            return
+        self.start_action(job_skaifox_install, password, path,
+                          done=lambda _r: self.info("skaifox-memory installed",
+                                                    "Restart Firefox: then SKAI for Firefox can use "
+                                                    "SKAI_ Memory."),
+                          title="Could not install skaifox-memory")
+
+    def remove_skaifox(self):
+        st = self.state
+        if self.busy_job or not st or not st["skaifox"]["version"]:
+            return
+        if self.choose("Remove skaifox-memory",
+                       "Uninstall skaifox-memory?<br><br>SKAI for Firefox keeps working, but without "
+                       "SKAI_ Memory. You can install it again here.",
+                       [("Remove", QtWidgets.QMessageBox.ButtonRole.DestructiveRole),
+                        ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
+            return
+        password = self._setup_password("uninstall skaifox-memory")
+        if password is False:
+            return
+        self.start_action(job_skaifox_remove, password, title="Could not remove skaifox-memory")
+
     # ── service on / off ───────────────────────────────────────────────────
     def toggle_service(self):
         st = self.state
@@ -1729,6 +2357,8 @@ class NotYet(QtWidgets.QWidget):
         super().__init__()
         self.setWindowTitle(WINDOW_TITLE)
         QtWidgets.QApplication.instance().setStyleSheet(stylesheet(skcommon.load_theme()))
+        self._theme_watch = skcommon.watch_theme(
+            self, lambda t: QtWidgets.QApplication.instance().setStyleSheet(stylesheet(t)))
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(32, 26, 32, 22)
         lay.setSpacing(14)

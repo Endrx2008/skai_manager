@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SKAI Manager
+GenericName=Local AI manager
+Comment=Install, remove or replace the local AI of Skorpion OS: Ollama, models, SKAI_ Memory access, Firefox memory link
+Exec=sh -c "exec python3 ~/.launcher/skai_manager.py"
+Icon=preferences-system
+Terminal=false
+Categories=Settings;
+Keywords=SKAI;AI;Ollama;model;models;memory;remote;
+StartupWMClass=skorpion-skai-manager

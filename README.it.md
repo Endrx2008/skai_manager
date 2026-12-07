@@ -31,6 +31,15 @@ successiva.
   - **PC remoto**: usa l'Ollama di un altro computer: `skai_remote.py`, avviato dal servizio utente
     `skai-remote.service`, ascolta su `127.0.0.1:11434` e passa ogni connessione a quel computer, così
     tutte le app continuano a funzionare senza modifiche. L'indirizzo è salvato in `~/.config/skai/remote.json`.
+  - **Setup**: tutto ciò che installa la procedura guidata si può installare, sostituire o rimuovere
+    qui, anche dopo che la procedura si è cancellata o se durante la procedura non c'era Internet: Ollama
+    (installa, sostituisci con l'ultima versione, disinstalla tenendo o cancellando i modelli), il modello
+    di embedding, l'accesso a SKAI_ Memory (gruppo `skai`) e `skaifox-memory` (dall'ultima release di
+    skaifox, oppure da un file `.deb` senza Internet). Se Ollama manca, SKAI Manager si apre su questa scheda.
+  - È anche nel launcher (e nel menu di Cinnamon): `skorpion-skai-manager.desktop`, installato in
+    `~/.local/share/applications/`.
+  - Tema chiaro e scuro condiviso con launcher, guida e sk_notes: se lo cambi in uno, cambia subito in
+    ogni finestra aperta (anche nella procedura guidata).
   - Ogni volta che legge lo stato scrive in `~/.config/skorpion-suite/settings.json` il modello usato
     dalle app (quello con più parametri, locale o sul PC remoto) e l'indirizzo di Ollama.
 
@@ -43,7 +52,8 @@ Internet serve per installare Ollama e scaricare i modelli; dopo, SKAI funziona 
 | `wizard.py` | procedura guidata di SKAI (primo avvio) |
 | `skai_manager.py` | SKAI Manager |
 | `skai_remote.py` | l'inoltro usato da PC remoto |
-| `skcommon.py` | temi e riconoscimento del desktop, lo stesso file di [launcher](https://github.com/Endrx2008/launcher) |
+| `skcommon.py` | temi (un solo tema per tutte le app SKAI, seguito subito) e riconoscimento del desktop, lo stesso file di [launcher](https://github.com/Endrx2008/launcher) |
+| `skorpion-skai-manager.desktop` | la voce di SKAI Manager nel launcher e nel menu (va in `~/.local/share/applications/`) |
 
 ## Avvio a mano
 

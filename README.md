@@ -29,6 +29,15 @@ already have newer updates: they reach Skorpion OS with its next version.
   - **Remote PC**: use the Ollama of another computer: `skai_remote.py`, started by the user service
     `skai-remote.service`, listens on `127.0.0.1:11434` and passes every connection to that computer,
     so every app keeps working unchanged. The address is kept in `~/.config/skai/remote.json`.
+  - **Setup**: everything the wizard installs can be installed, replaced or removed here, also after
+    the wizard deleted itself or when there was no Internet during it: Ollama (install, replace with
+    the latest version, uninstall keeping or deleting the models), the embedding model, the SKAI_ Memory
+    access (group `skai`) and `skaifox-memory` (from the latest skaifox release, or from a `.deb` file
+    without Internet). When Ollama is missing SKAI Manager opens on this tab.
+  - It is also in the launcher (and in the Cinnamon menu): `skorpion-skai-manager.desktop`, installed in
+    `~/.local/share/applications/`.
+  - Light and dark theme shared with the launcher, the guide and sk_notes: switched in one of them,
+    it changes at once in every open window (also in the wizard).
   - Every time it reads the state it writes the model the apps use (the one with the most parameters,
     local or on the remote PC) and the Ollama address in `~/.config/skorpion-suite/settings.json`.
 
@@ -41,7 +50,8 @@ The internet is needed to install Ollama and to download models; after that SKAI
 | `wizard.py` | SKAI setup wizard (first boot) |
 | `skai_manager.py` | SKAI Manager |
 | `skai_remote.py` | the forwarder used by Remote PC |
-| `skcommon.py` | themes and desktop detection, the same file as in [launcher](https://github.com/Endrx2008/launcher) |
+| `skcommon.py` | themes (one theme for every SKAI app, followed live) and desktop detection, the same file as in [launcher](https://github.com/Endrx2008/launcher) |
+| `skorpion-skai-manager.desktop` | the launcher and menu entry of SKAI Manager (goes in `~/.local/share/applications/`) |
 
 ## Run by hand
 

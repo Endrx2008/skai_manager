@@ -28,7 +28,7 @@ from PySide6.QtGui import QFont, QColor, QPalette, QGuiApplication
 # ─────────────────────────── COLORS ────────────────────────────
 # The Skorpion palettes and the theme file shared with the launcher live in skcommon.py, next to this file.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from skcommon import PALETTES as _SK_PALETTES, load_theme, save_theme  # noqa: E402  pylint: disable=wrong-import-position
+from skcommon import PALETTES as _SK_PALETTES, load_theme, save_theme, watch_theme  # noqa: E402  pylint: disable=wrong-import-position
 
 # skcommon key -> the name this file uses
 _NAMES = {"BG": "bg", "BG2": "bg2", "ACCENT": "accent", "ACCENT2": "accent2", "TEXT": "text", "TEXT_DIM": "dim",
@@ -1117,6 +1117,8 @@ class SkaiSetupWindow(QMainWindow):
         self._addon_results = []       # [(tag, error)] of the add-on downloads
         self._build_ui()
         self._show_welcome()
+        # the theme switched in another SKAI app (launcher, guide …) changes here at once
+        self._theme_watch = watch_theme(self, self._follow_theme)
 
     # ── build ──────────────────────────────────────────────────
     def _build_ui(self):
@@ -1621,6 +1623,7 @@ class SkaiSetupWindow(QMainWindow):
         self._thread.quit()
         self._thread.wait()
         self.btn_theme.setEnabled(True)
+        self._follow_theme(load_theme(), redraw=False)  # switched elsewhere during the install
         self._relogin = self._worker.relogin
         self._chat_model = self._worker.chat_model
         if success and not self._remote:
@@ -1747,6 +1750,7 @@ class SkaiSetupWindow(QMainWindow):
         self._thread.quit()
         self._thread.wait()
         self.btn_theme.setEnabled(True)
+        self._follow_theme(load_theme(), redraw=False)  # switched elsewhere during the downloads
         self._addon_results = results
         self._show_finish(True, "Setup completed successfully!")
 
@@ -1829,16 +1833,27 @@ class SkaiSetupWindow(QMainWindow):
         except Exception:
             pass
 
+    def _busy(self) -> bool:
+        return hasattr(self, '_thread') and self._thread.isRunning()
+
     def _toggle_theme(self):
-        if hasattr(self, '_thread') and self._thread.isRunning():
+        if self._busy():
             return
-        set_theme("light" if THEME == "dark" else "dark")
-        save_theme(THEME)
+        save_theme("light" if THEME == "dark" else "dark")
+        self._follow_theme(load_theme())
+
+    def _follow_theme(self, theme, redraw=True):
+        """Shows the wizard in `theme` (also when another SKAI app switched it). A screen with a
+        running install cannot be redrawn: then the new theme comes with the next screen."""
+        if theme == THEME or self._busy():
+            return
+        set_theme(theme)
         apply_palette(QApplication.instance())
         self.setStyleSheet(STYLESHEET)
         screen = self._screen
         self._build_ui()  # new widgets pick up the new colours
-        screen()
+        if redraw and screen:
+            screen()
 
     def keyPressEvent(self, event):
         if hasattr(self, '_thread') and self._thread.isRunning():
