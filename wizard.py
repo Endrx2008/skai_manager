@@ -678,8 +678,8 @@ class InstallWorker(QObject):
         try:
             import skai_manager as skm
             self.chat_model = skm.write_suite_settings(skm.api_models(skm.LOCAL_URL, timeout=15))
-            self.log.emit(f"[✓] SKAI apps will use {self.chat_model or 'the biggest model'} "
-                          f"({skm.SUITE_SETTINGS_FILE}).")
+            self.log.emit(f"[✓] Automatic model: {self.chat_model or 'the biggest model'}; each app "
+                          f"can get another one in SKAI Manager ({skm.SUITE_SETTINGS_FILE}).")
         except Exception as e:
             self.log.emit(f"[!] Suite settings not written: {e}")
 
@@ -1509,7 +1509,7 @@ class SkaiSetupWindow(QMainWindow):
         self._remote_result.setObjectName("ok")
         self._remote_result.setText(
             f"✓ Ollama {res['version']}, {len(res['models'])} model(s). "
-            f"SKAI will use {best['name']} (the one with the most parameters).")
+            f"Automatic model: {best['name']} (the most parameters); SKAI Manager can give each app another one.")
         self._repolish(self._remote_result)
 
     def _remote_failed(self, msg):

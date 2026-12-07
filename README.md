@@ -22,9 +22,13 @@ already have newer updates: they reach Skorpion OS with its next version.
   embedding model (nothing checked by default; the one for the same kind of PC as the chat model is
   preselected). When the setup is over it deletes itself; until then SKAI Manager does nothing.
 - **SKAI Manager** (`skai_manager.py`, **Alt + F9**, every edition):
-  - **Models**: download a Qwen 2.5 model (3B, 7B, 14B *recommended*, 32B, 72B) or any model found by
-    name in the Ollama library, and remove models. Every Skorpion app uses the installed model with
-    the **most parameters**, so one model at a time is enough: SKAI Manager reminds you before each download.
+  - **Apps**: every Skorpion app that uses SKAI is listed here by itself (see [SKAI_APPS.md](SKAI_APPS.md)).
+    Turn SKAI on or off for all apps at once or for one app, and choose the model of each app: the chat
+    model and, for the apps that search by meaning (sk_notes), the embedding model or none.
+    **Automatic** (the default) is the installed model with the most parameters, as before.
+  - **Models**: download a Qwen 2.5 model (3B, 7B, 14B *recommended*, 32B, 72B), an embedding model
+    or any model found by name in the Ollama library, and remove models. Each installed model shows
+    whether it is a chat or an embedding model and which apps use it.
   - **On / Off**: stops or starts the local `ollama.service`.
   - **Remote PC**: use the Ollama of another computer: `skai_remote.py`, started by the user service
     `skai-remote.service`, listens on `127.0.0.1:11434` and passes every connection to that computer,
@@ -38,8 +42,9 @@ already have newer updates: they reach Skorpion OS with its next version.
     `~/.local/share/applications/`.
   - Light and dark theme shared with the launcher, the guide and sk_notes: switched in one of them,
     it changes at once in every open window (also in the wizard).
-  - Every time it reads the state it writes the model the apps use (the one with the most parameters,
-    local or on the remote PC) and the Ollama address in `~/.config/skorpion-suite/settings.json`.
+  - The choices of the Apps tab go to `~/.config/skorpion-suite/settings.json` (with the Ollama address
+    and the Automatic model, local or on the remote PC); the apps read them each time they use SKAI.
+    The Firefox extension gets them through `~/.mozilla/managed-storage/skai@skorpion.json`.
 
 The internet is needed to install Ollama and to download models; after that SKAI works offline.
 
@@ -50,6 +55,8 @@ The internet is needed to install Ollama and to download models; after that SKAI
 | `wizard.py` | SKAI setup wizard (first boot) |
 | `skai_manager.py` | SKAI Manager |
 | `skai_remote.py` | the forwarder used by Remote PC |
+| `skai_settings.py` | reads the choices of the Apps tab and picks the model; the same file is copied in every Python SKAI app |
+| `SKAI_APPS.md` | what an app does to appear in the Apps tab and use the model chosen there |
 | `skcommon.py` | themes (one theme for every SKAI app, followed live) and desktop detection, the same file as in [launcher](https://github.com/Endrx2008/launcher) |
 | `skorpion-skai-manager.desktop` | the launcher and menu entry of SKAI Manager (goes in `~/.local/share/applications/`) |
 

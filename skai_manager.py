@@ -8,8 +8,13 @@
 SKAI setup wizard is done (while ~/.launcher/wizard.py still exists it
 does nothing).
 
-  Models     download Ollama models (the wizard's Qwen 2.5 family, or any
-             model found by name in the Ollama library) and remove them.
+  Apps       every Skorpion app that uses the AI (found through its descriptor,
+             see SKAI_APPS.md): turn SKAI on or off for all of them or for one,
+             and choose the model each one uses (chat model, and the embedding
+             model for the apps that search by meaning).
+  Models     download Ollama models (the wizard's Qwen 2.5 family, the
+             embedding models, or any model found by name in the Ollama
+             library) and remove them.
   On / Off   stop or start the local Ollama service.
   Remote PC  use the Ollama of another computer instead of the local one
              (skai_remote.py forwards 127.0.0.1:11434 to it).
@@ -19,11 +24,11 @@ does nothing).
              So everything stays manageable after the wizard deleted itself,
              also when there was no Internet during the wizard.
 
-Every Skorpion app uses the installed model with the MOST PARAMETERS, so
-one model at a time is enough: the app warns about that before every download.
-Each time it reads the state it also writes that model (and the Ollama address)
-in ~/.config/skorpion-suite/settings.json, so the apps follow a new download,
-a removal or a remote PC."""
+By default (Automatic) an app uses the installed chat model with the MOST
+PARAMETERS, as before; in the Apps tab the user can give it another one.
+The choices go to ~/.config/skorpion-suite/settings.json (skai_settings.py),
+which the apps read each time they use the AI; browser extensions get them
+through Firefox's managed storage."""
 
 import os
 import re
@@ -47,8 +52,9 @@ from PySide6 import QtWidgets, QtGui, QtCore, QtNetwork
 from PySide6.QtCore import Qt, Signal
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))  # skcommon.py
+sys.path.insert(0, str(HERE))  # skcommon.py, skai_settings.py
 import skcommon  # noqa: E402
+import skai_settings  # noqa: E402
 from skcommon import PALETTES, FONT  # noqa: E402
 
 # Wayland app_id: ~/.config/hypr/hyprland.lua matches it to float and center the window
@@ -130,12 +136,11 @@ MODELS = [
 ]
 BADGE_IDS = ["badge_light", "badge_balanced", "badge_default", "badge_advanced", "badge_max"]
 
-ONE_MODEL_NOTE = (
-    "The whole Skorpion suite always uses the installed model with the <b>most parameters</b>. "
-    "Keeping more than one model only takes disk space, and a smaller model "
-    "downloaded next to a bigger one is never used. To move to a smaller model, "
-    "remove the bigger one."
+MODELS_NOTE = (
+    "Apps set to <b>Automatic</b> use the installed chat model with the most parameters. "
+    "In the APPS tab you can give each app any of the installed models."
 )
+AUTO = "Automatic"
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -167,11 +172,18 @@ def short_name(name: str) -> str:
 
 
 def best_model(models):
-    """The model every Skorpion app picks: the one with the most parameters
-    (skcommon.biggest_model). A model not downloaded yet has no parameter
-    count, so the download questions below compare sizes on disk instead:
-    within one family (Qwen 2.5) that is the same order."""
-    return skcommon.biggest_model(models)
+    """The automatic chat model: the chat model with the most parameters
+    (embedding models can't chat, so they are never the automatic choice)."""
+    return skai_settings.biggest(skai_settings.chat_models(models))
+
+
+def best_embed_model(models):
+    """The automatic embedding model: the embedding model with the most parameters."""
+    return skai_settings.biggest(skai_settings.embed_models(models))
+
+
+def model_kind(model):
+    return "embedding" if skai_settings.is_embedding_model(model) else "chat"
 
 
 def run(argv, timeout=30, input_text=None):
@@ -247,29 +259,133 @@ def save_remote(cfg):
     REMOTE_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
-def write_suite_settings(models):
-    """Tell the Skorpion apps which Ollama and which model to use: ~/.config/skorpion-suite/settings.json,
-    keys ollama_host and ollama_model (read by sk_notes). The host stays this computer's Ollama port also
-    with a remote PC (skai_remote.py forwards it); the model is the one with the most parameters among
-    those Ollama lists there, "" when there is none (= the apps choose). Other keys are kept; the file
-    is only written when something changes. Returns the model name written."""
-    best = best_model(models)
-    model = best["name"] if best else ""
-    data = {}
-    try:
-        data = json.loads(SUITE_SETTINGS_FILE.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            data = {}
-    except Exception:
-        data = {}
-    if data.get("ollama_host") == SUITE_OLLAMA_HOST and data.get("ollama_model") == model:
-        return model
-    data.update({"ollama_host": SUITE_OLLAMA_HOST, "ollama_model": model})
+def save_suite_settings(data):
+    """Writes the whole settings file (temporary file + rename: an app never reads it half written)."""
     SUITE_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = SUITE_SETTINGS_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, SUITE_SETTINGS_FILE)
+
+
+def write_suite_settings(models):
+    """~/.config/skorpion-suite/settings.json, keys ollama_host and ollama_model. The host stays this
+    computer's Ollama port also with a remote PC (skai_remote.py forwards it); ollama_model is the
+    automatic chat model (most parameters), kept for app versions older than the per-app choice,
+    "" when there is none. Other keys are kept; the file is only written when something changes.
+    Returns the model name written."""
+    best = best_model(models)
+    model = best["name"] if best else ""
+    data = skai_settings.read_settings()
+    if data.get("ollama_host") == SUITE_OLLAMA_HOST and data.get("ollama_model") == model:
+        return model
+    data.update({"ollama_host": SUITE_OLLAMA_HOST, "ollama_model": model})
+    save_suite_settings(data)
     return model
+
+
+def set_app_choice(app_id, key, value):
+    """One choice of the APPS tab: key 'enabled' (bool), 'chat_model' or 'embed_model' (str,
+    "" = automatic, 'off' = no embedding model). app_id None = the switch of all apps."""
+    data = skai_settings.read_settings()
+    if app_id is None:
+        data["skai_enabled"] = bool(value)
+    else:
+        apps = data.get("skai_apps")
+        apps = apps if isinstance(apps, dict) else {}
+        entry = apps.get(app_id)
+        entry = entry if isinstance(entry, dict) else {}
+        entry[key] = value
+        apps[app_id] = entry
+        data["skai_apps"] = apps
+    save_suite_settings(data)
+
+
+def forget_model(name):
+    """After a model was removed: the apps that had chosen it go back to Automatic.
+    Returns the ids of those apps."""
+    data = skai_settings.read_settings()
+    apps = data.get("skai_apps")
+    if not isinstance(apps, dict):
+        return []
+    changed = []
+    for app_id, entry in apps.items():
+        if not isinstance(entry, dict):
+            continue
+        for key in ("chat_model", "embed_model"):
+            if entry.get(key) and full_name(entry[key]) == full_name(name):
+                entry[key] = ""
+                changed.append(app_id)
+    if changed:
+        save_suite_settings(data)
+    return changed
+
+
+def _expand(path):
+    return pathlib.Path(os.path.expanduser(str(path)))
+
+
+def load_apps():
+    """The apps that use SKAI: the descriptors in ~/.local/share/skorpion-suite/apps.d (written by
+    the apps) and in /usr/share/skorpion-suite/apps.d (installed by their packages); the user's
+    file wins over a system file with the same id. An app with a 'detect' list is kept only
+    if one of those paths exists. Sorted by name."""
+    found = {}
+    for folder in [skai_settings.USER_APPS_DIR] + skai_settings.system_apps_dirs():
+        try:
+            files = sorted(folder.glob("*.json"))
+        except OSError:
+            continue
+        for f in files:
+            try:
+                d = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            app_id = str(d.get("id") or "") if isinstance(d, dict) else ""
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", app_id) or app_id in found:
+                continue
+            detect = d.get("detect")
+            if isinstance(detect, list) and detect and not any(_expand(p).exists() for p in detect):
+                continue
+            kinds = [k for k in (d.get("models") or ["chat"]) if k in skai_settings.KINDS] or ["chat"]
+            found[app_id] = {"id": app_id, "name": str(d.get("name") or app_id),
+                             "description": str(d.get("description") or ""), "models": kinds,
+                             "managed_storage": d.get("managed_storage")
+                             if isinstance(d.get("managed_storage"), dict) else None}
+    return sorted(found.values(), key=lambda a: a["name"].lower())
+
+
+def write_managed_storage(apps, settings):
+    """For the browser extensions (they can't read settings.json): <dir>/<extension_id>.json in
+    the folders their descriptor names (Firefox: ~/.mozilla/managed-storage). Only written when
+    something changed; a folder that can't be written is skipped."""
+    for app in apps:
+        ms = app.get("managed_storage")
+        ext = str((ms or {}).get("extension_id") or "")
+        if not ext or not re.fullmatch(r"[\w.@{}-]+", ext):
+            continue
+        cfg = skai_settings.app_config(app["id"], settings)
+        text = json.dumps({
+            "name": ext,
+            "description": "SKAI settings written by SKAI Manager",
+            "type": "storage",
+            "data": {"skai_enabled": cfg["enabled"], "chat_model": cfg["chat_model"],
+                     "embed_model": cfg["embed_model"], "ollama_host": cfg["host"]},
+        }, indent=2) + "\n"
+        for folder in ms.get("dirs") or []:
+            try:
+                path = _expand(folder) / f"{ext}.json"
+                # only inside the home folder: a descriptor must not make us write elsewhere
+                if not str(folder).startswith("~/") or ".." in pathlib.Path(str(folder)).parts:
+                    continue
+                if path.exists() and path.read_text(encoding="utf-8") == text:
+                    continue
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(path.name + ".tmp")
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, path)
+            except OSError as e:
+                print(f"skai_manager: managed storage for {ext} not written in {folder}: {e}",
+                      file=sys.stderr)
 
 
 def ollama_cli_version():
@@ -318,6 +434,11 @@ def read_state():
         "group": group_state(),
         "skaifox": skaifox_state(),
     }
+    try:
+        st["apps"], st["settings"] = read_apps_state()
+    except Exception as e:
+        print(f"skai_manager: apps not read: {e}", file=sys.stderr)
+        st["apps"], st["settings"] = [], {}
     st["active"] = st["unit"] and ollama_active()
     st["enabled"] = st["unit"] and ollama_enabled()
     st["user_serve"] = bool(user_ollama_pids())
@@ -328,11 +449,20 @@ def read_state():
     except Exception as e:
         st["error"] = str(e)
         return st
-    try:  # a new download, a removal or a remote PC changes the model the apps must use
+    try:  # a new download, a removal or a remote PC changes the automatic model
         write_suite_settings(st["models"])
     except Exception as e:
         print(f"skai_manager: {SUITE_SETTINGS_FILE} not written: {e}", file=sys.stderr)
     return st
+
+
+def read_apps_state():
+    """The apps and their choices (cheap: also read when Ollama is off). Also refreshes the
+    managed storage of the browser extensions."""
+    apps = load_apps()
+    settings = skai_settings.read_settings()
+    write_managed_storage(apps, settings)
+    return apps, settings
 
 
 def parse_endpoint(text):
@@ -1110,14 +1240,15 @@ class SkaiManager(QtWidgets.QWidget):
         stats.setSpacing(10)
         self.stat_where = self._stat(stats, "AI RUNS ON")
         self.stat_ollama = self._stat(stats, "OLLAMA")
-        self.stat_model = self._stat(stats, "MODEL IN USE")
+        self.stat_model = self._stat(stats, "AUTOMATIC MODEL")
         root.addLayout(stats)
 
         self.tabs = QtWidgets.QTabWidget()
         self.tabs.setDocumentMode(True)
-        self.tabs.addTab(self._models_tab(), "MODELS")
+        self.apps_index = self.tabs.addTab(self._apps_tab(), "APPS")
+        self.models_index = self.tabs.addTab(self._models_tab(), "MODELS")
         self.tabs.addTab(self._service_tab(), "ON / OFF")
-        self.tabs.addTab(self._remote_tab(), "REMOTE PC")
+        self.remote_index = self.tabs.addTab(self._remote_tab(), "REMOTE PC")
         self.setup_index = self.tabs.addTab(self._setup_tab(), "SETUP")
         self._setup_shown = False     # opened by itself once when Ollama is missing
         root.addWidget(self.tabs, 1)
@@ -1164,6 +1295,39 @@ class SkaiManager(QtWidgets.QWidget):
         area.setWidget(inner)
         return area
 
+    def _apps_tab(self):
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(4, 14, 12, 8)
+        lay.setSpacing(10)
+
+        top = QtWidgets.QFrame()
+        top.setObjectName("row")
+        tl = QtWidgets.QHBoxLayout(top)
+        tl.setContentsMargins(16, 12, 14, 12)
+        texts = QtWidgets.QVBoxLayout()
+        texts.setSpacing(2)
+        texts.addWidget(label("SKAI IN ALL APPS", "modelName"))
+        self.all_text = label("", "small", wrap=True)
+        texts.addWidget(self.all_text)
+        tl.addLayout(texts, 1)
+        self.btn_all = button("", "primary", self.toggle_all_apps)
+        self.btn_all.setToolTip("Turn the SKAI features of every app on or off")
+        tl.addWidget(self.btn_all, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(top)
+
+        lay.addSpacing(4)
+        lay.addWidget(label("APPS THAT USE SKAI", "section"))
+        self.apps_box = QtWidgets.QVBoxLayout()
+        self.apps_box.setSpacing(6)
+        lay.addLayout(self.apps_box)
+        lay.addWidget(note(
+            "ⓘ  <b>Automatic</b> = the installed model with the most parameters, as before. "
+            "A change counts the next time the app uses SKAI. An app appears here once it is "
+            "installed (some only after their first start). Get more models in the MODELS tab."))
+        lay.addStretch()
+        return self._scroll(page)
+
     def _models_tab(self):
         page = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(page)
@@ -1175,7 +1339,7 @@ class SkaiManager(QtWidgets.QWidget):
         self.installed_box = QtWidgets.QVBoxLayout()
         self.installed_box.setSpacing(6)
         lay.addLayout(self.installed_box)
-        lay.addWidget(note("ⓘ  " + ONE_MODEL_NOTE))
+        lay.addWidget(note("ⓘ  " + MODELS_NOTE))
 
         lay.addSpacing(6)
         lay.addWidget(label("QWEN 2.5 FAMILY  ·  THE MODELS OFFERED BY THE SETUP WIZARD", "section"))
@@ -1207,6 +1371,35 @@ class SkaiManager(QtWidgets.QWidget):
         lay.addLayout(grid)
         self.qwen_hint = label("Hover a card for details. Click it to download that model.", "small")
         lay.addWidget(self.qwen_hint)
+
+        lay.addSpacing(6)
+        lay.addWidget(label("EMBEDDING MODELS  ·  SEARCH BY MEANING", "section"))
+        lay.addWidget(label(
+            "They turn text into numbers, so an app can find notes by their meaning and not only by "
+            "their words (sk_notes: \"meeting\" also finds \"appointment\"). They can't chat. "
+            "The setup wizard offers them after the chat model.", "small", wrap=True))
+        egrid = QtWidgets.QGridLayout()
+        egrid.setSpacing(8)
+        for i, (tag, text) in enumerate(EMBED_MODELS):
+            parts = [p.strip() for p in text.split("·")]
+            card = ClickFrame()
+            card.setObjectName("card")
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+            card.setToolTip(f"{text}\n\nClick to download {tag}.")
+            cl = QtWidgets.QVBoxLayout(card)
+            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setSpacing(4)
+            cl.addWidget(label(parts[0], "modelName", wrap=True))
+            cl.addWidget(label("  ·  ".join(parts[1:2] + parts[3:]), "small", wrap=True))
+            size = parts[2] if len(parts) > 2 else ""
+            state = label(size, "small")
+            cl.addWidget(state)
+            card.state_label = state
+            card.size_text = size
+            card.clicked.connect(lambda t=tag: self.request_download(t))
+            egrid.addWidget(card, 0, i)
+            self.cards[tag] = card
+        lay.addLayout(egrid)
 
         lay.addSpacing(6)
         lay.addWidget(label("FIND A MODEL BY NAME", "section"))
@@ -1366,29 +1559,20 @@ class SkaiManager(QtWidgets.QWidget):
 
         self.row_model = self._setup_row(
             lay, "Chat model",
-            "The model the SKAI features use (always the installed one with the most "
-            "parameters). Download or remove models in the MODELS tab.")
+            "The models the SKAI features talk with. Download or remove them in the MODELS tab; "
+            "choose which one each app uses in the APPS tab.")
         self._setup_button(self.row_model, "OPEN THE MODELS TAB", "secondary",
-                           lambda: self.tabs.setCurrentIndex(0), "Go to the MODELS tab")
+                           lambda: self.tabs.setCurrentIndex(self.models_index), "Go to the MODELS tab")
         self.row_model.buttons.addStretch()
 
         self.row_embed = self._setup_row(
             lay, "Embedding model  ·  add-on",
             "Lets SKAI search your notes by meaning, not only by their words (sk_notes: "
-            "\"meeting\" also finds \"appointment\"). The wizard offers it after the chat model.")
-        self.embed_combo = QtWidgets.QComboBox()
-        for tag, text in EMBED_MODELS:
-            self.embed_combo.addItem(text, tag)
-        self.embed_combo.setCurrentIndex(2)
-        self.embed_combo.currentIndexChanged.connect(lambda _i: self._fill_setup(self.state)
-                                                     if self.state else None)
-        self.row_embed.buttons.addWidget(self.embed_combo, 1)
-        self.btn_embed_get = self._setup_button(
-            self.row_embed, "DOWNLOAD", "primary", self.download_embedding,
-            "Download the embedding model chosen in the list")
-        self.btn_embed_remove = self._setup_button(
-            self.row_embed, "REMOVE", "danger", self.remove_embedding,
-            "Delete the embedding model chosen in the list from disk")
+            "\"meeting\" also finds \"appointment\"). The wizard offers it after the chat model. "
+            "Download or remove it in the MODELS tab; turn it off for an app in the APPS tab.")
+        self._setup_button(self.row_embed, "OPEN THE MODELS TAB", "secondary",
+                           lambda: self.tabs.setCurrentIndex(self.models_index), "Go to the MODELS tab")
+        self.row_embed.buttons.addStretch()
 
         self.row_group = self._setup_row(
             lay, "SKAI_ Memory access",
@@ -1421,7 +1605,7 @@ class SkaiManager(QtWidgets.QWidget):
             "Instead of Ollama on this computer, SKAI can use the one of another computer of your "
             "network (the wizard's \"Ollama of another PC\" card).")
         self._setup_button(self.row_remote, "OPEN THE REMOTE PC TAB", "secondary",
-                           lambda: self.tabs.setCurrentIndex(2), "Go to the REMOTE PC tab")
+                           lambda: self.tabs.setCurrentIndex(self.remote_index), "Go to the REMOTE PC tab")
         self.row_remote.buttons.addStretch()
         lay.addStretch()
         return self._scroll(page)
@@ -1565,6 +1749,7 @@ class SkaiManager(QtWidgets.QWidget):
         best = best_model(st["models"])
         self.stat_model.setText(short_name(best["name"]) if best else "—")
 
+        self._fill_apps(st)
         self._fill_installed(st, best)
         self._fill_cards(st)
         self._fill_service(st)
@@ -1594,6 +1779,7 @@ class SkaiManager(QtWidgets.QWidget):
             b.setEnabled(models_ok)
         for b in self.findChildren(QtWidgets.QPushButton, "danger"):
             b.setEnabled(models_ok)
+        self.btn_all.setEnabled(idle)   # the APPS tab works also with Ollama off
         self.btn_service.setEnabled(idle and st.get("installed", False)
                                     and not st.get("remote_on", False))
         self.btn_test.setEnabled(idle)
@@ -1628,19 +1814,27 @@ class SkaiManager(QtWidgets.QWidget):
                 "No model installed: the SKAI features don't work until you download one "
                 "(see below).", "muted", wrap=True))
             return
-        for m in sorted(st["models"], key=lambda m: -m["size"]):
+        users = self._model_users(st)
+        for m in sorted(st["models"], key=lambda m: (model_kind(m) != "chat", -m["size"])):
             row = QtWidgets.QFrame()
             row.setObjectName("row")
             row.setMinimumHeight(46)
             rl = QtWidgets.QHBoxLayout(row)
             rl.setContentsMargins(14, 8, 10, 8)
             rl.addWidget(label(short_name(m["name"]), "modelName"))
+            kind = label("EMBEDDING" if model_kind(m) == "embedding" else "CHAT", "small")
+            rl.addWidget(kind, 0, Qt.AlignmentFlag.AlignVCenter)
             if best and m["name"] == best["name"]:
-                badge = label("IN USE", "inUse")
+                badge = label("AUTOMATIC", "inUse")
+                badge.setToolTip("Apps set to Automatic use this chat model (the one with the most parameters)")
                 badge.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed,
                                     QtWidgets.QSizePolicy.Policy.Fixed)
                 rl.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
             rl.addStretch()
+            used = users.get(m["name"], [])
+            used_lbl = label("used by " + ", ".join(used) if used else "not used now", "small")
+            rl.addWidget(used_lbl)
+            rl.addSpacing(10)
             rl.addWidget(label(human_size(m["size"]), "small"))
             if not st["remote_on"]:
                 rm = button("Remove", "danger", lambda _=False, n=m["name"]: self.request_remove(n))
@@ -1651,10 +1845,129 @@ class SkaiManager(QtWidgets.QWidget):
             self.installed_box.addWidget(label(
                 "The models are managed on the other computer: downloads and removals are "
                 "disabled while you are connected.", "small", wrap=True))
-        elif len(st["models"]) > 1:
-            self.installed_box.addWidget(label(
-                f"Only {short_name(best['name'])} is used. The other models just take disk "
-                "space: you can remove them.", "small", wrap=True))
+
+    # ── apps tab ───────────────────────────────────────────────────────────
+    def _model_users(self, st):
+        """{model name: [app names]} for the apps that are on, with what they would use now."""
+        users = {}
+        settings = st.get("settings") or {}
+        for app in st.get("apps") or []:
+            cfg = skai_settings.app_config(app["id"], settings)
+            if not cfg["enabled"]:
+                continue
+            names = []
+            if "chat" in app["models"]:
+                names.append(skai_settings.pick_chat_model(app["id"], st["models"], settings))
+            if "embedding" in app["models"]:
+                names.append(skai_settings.pick_embed_model(app["id"], st["models"], settings))
+            for n in names:
+                if n:
+                    users.setdefault(n, []).append(app["name"])
+        return users
+
+    def _model_combo(self, app, kind, chosen, st):
+        """Combo box of one choice of one app: Automatic, the installed models of that kind,
+        Off (embedding only), and a chosen model that is not installed any more."""
+        combo = QtWidgets.QComboBox()
+        combo.setMinimumWidth(260)
+        if kind == "chat":
+            models, best = skai_settings.chat_models(st["models"]), best_model(st["models"])
+        else:
+            models, best = skai_settings.embed_models(st["models"]), best_embed_model(st["models"])
+        auto = f"{AUTO}  ·  {short_name(best['name'])}" if best else \
+            f"{AUTO}  ·  {'none installed' if st['api'] else 'Ollama off'}"
+        combo.addItem(auto, "")
+        for m in sorted(models, key=lambda m: -skai_settings.parameter_count(m)):
+            size = (m.get("details") or {}).get("parameter_size") or human_size(m["size"])
+            combo.addItem(f"{short_name(m['name'])}  ·  {size}", m["name"])
+        if kind == "embedding":
+            combo.addItem("Off  ·  search by words only", skai_settings.EMBED_OFF)
+        if chosen and combo.findData(chosen) < 0 and combo.findData(full_name(chosen)) < 0:
+            combo.addItem(f"{short_name(full_name(chosen))}  ·  not installed (uses Automatic)", chosen)
+        idx = combo.findData(chosen)
+        if idx < 0 and chosen:
+            idx = combo.findData(full_name(chosen))
+        combo.setCurrentIndex(max(idx, 0))
+        combo.setToolTip("Which model this app uses. Automatic = the installed one with the most parameters.")
+        key = "chat_model" if kind == "chat" else "embed_model"
+        combo.activated.connect(lambda _i, c=combo, a=app["id"], k=key: self._choose(a, k, c.currentData()))
+        return combo
+
+    def _fill_apps(self, st):
+        clear_layout(self.apps_box)
+        settings = st.get("settings") or {}
+        on = settings.get("skai_enabled", True) is not False
+        self.all_text.setText(
+            "On: the apps below can use SKAI; each one can still be turned off on its own." if on else
+            "Off: no app uses SKAI now. The choices below are kept for when you turn it on again.")
+        self.btn_all.setText("TURN OFF ALL" if on else "TURN ON ALL")
+        self.btn_all.setObjectName("danger" if on else "primary")
+        repolish(self.btn_all)
+        apps = st.get("apps") or []
+        if not apps:
+            self.apps_box.addWidget(label(
+                "No app that uses SKAI was found yet. The Skorpion apps appear here once they are "
+                "installed; some only after you start them once.", "muted", wrap=True))
+            return
+        for app in apps:
+            cfg = skai_settings.app_config(app["id"], settings)
+            # the app's own switch, without the one of all apps
+            app_on = skai_settings.app_config(app["id"], dict(settings, skai_enabled=True))["enabled"]
+            row = QtWidgets.QFrame()
+            row.setObjectName("row")
+            fl = QtWidgets.QVBoxLayout(row)
+            fl.setContentsMargins(16, 10, 14, 12)
+            fl.setSpacing(6)
+            top = QtWidgets.QHBoxLayout()
+            top.addWidget(label(app["name"], "modelName"))
+            if not on:
+                state, tone = "OFF  ·  ALL APPS OFF", "off"
+            else:
+                state, tone = ("ON", "ok") if app_on else ("OFF", "off")
+            st_lbl = label(state, "statValue")
+            st_lbl.setProperty("tone", tone)
+            top.addWidget(st_lbl)
+            top.addStretch()
+            tb = button("TURN OFF" if app_on else "TURN ON", "secondary",
+                        lambda _=False, a=app["id"], v=not app_on: self._choose(a, "enabled", v))
+            tb.setToolTip(f"Turn the SKAI features of {app['name']} on or off")
+            top.addWidget(tb)
+            fl.addLayout(top)
+            if app["description"]:
+                fl.addWidget(label(app["description"], "small", wrap=True))
+            form = QtWidgets.QGridLayout()
+            form.setHorizontalSpacing(12)
+            form.setVerticalSpacing(6)
+            r = 0
+            for kind, title, key in (("chat", "Chat model", "chat_model"),
+                                     ("embedding", "Embedding model", "embed_model")):
+                if kind not in app["models"]:
+                    continue
+                form.addWidget(label(title, "small"), r, 0)
+                form.addWidget(self._model_combo(app, kind, cfg[key], st), r, 1)
+                r += 1
+            form.setColumnStretch(2, 1)
+            fl.addLayout(form)
+            self.apps_box.addWidget(row)
+
+    def _choose(self, app_id, key, value):
+        """A choice of the APPS tab: saved at once, then the tab is drawn again (later: the
+        widget that sent the signal must not be deleted while it is still in its handler)."""
+        try:
+            set_app_choice(app_id, key, value)
+            apps, settings = read_apps_state()
+        except Exception as e:
+            self.warn("Not saved", f"The choice could not be saved in {SUITE_SETTINGS_FILE}:\n{e}")
+            return
+        if self.state is not None:
+            self.state["apps"], self.state["settings"] = apps, settings
+            QtCore.QTimer.singleShot(0, lambda: self.state and (
+                self._fill_apps(self.state), self._fill_installed(self.state, best_model(self.state["models"])),
+                self._update_enabled()))
+
+    def toggle_all_apps(self):
+        settings = (self.state or {}).get("settings") or skai_settings.read_settings()
+        self._choose(None, "enabled", settings.get("skai_enabled", True) is False)
 
     def _fill_cards(self, st):
         names = {m["name"] for m in st["models"]} if not st["remote_on"] else set()
@@ -1711,7 +2024,7 @@ class SkaiManager(QtWidgets.QWidget):
             best = best_model(st["models"])
             self.remote_state.setText(
                 f"● Connected to {cfg.get('host')}:{cfg.get('port')}. "
-                + (f"The Skorpion apps use its model {short_name(best['name'])}."
+                + (f"Its Automatic model is {short_name(best['name'])}."
                    if best else "It has no model: download one there.")
                 + ("" if st["api"] else "  It does not answer right now."))
             self.remote_state.setObjectName("ok" if st["api"] else "error")
@@ -1763,7 +2076,6 @@ class SkaiManager(QtWidgets.QWidget):
             QtCore.QTimer.singleShot(50, lambda: self._decide_download(name, size))
             return
         models = self.state["models"] if self.state else []
-        best = best_model(models)
         nice = short_name(full_name(name))
         size_txt = human_size(size) if size else "unknown size"
         free = free_space()
@@ -1778,104 +2090,53 @@ class SkaiManager(QtWidgets.QWidget):
                         [("OK", QtWidgets.QMessageBox.ButtonRole.RejectRole)],
                         QtWidgets.QMessageBox.Icon.Warning)
             return
-        replace = []
-        if not best:
-            if self.choose("Download", f"Download <b>{html.escape(nice)}</b> ({size_txt})?",
-                           [("Download", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
-                            ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
-                return
-        elif size and size <= best["size"]:
-            bigger = [m["name"] for m in models if m["size"] >= size]
-            bigger_txt = ", ".join(short_name(n) for n in bigger)
-            answer = self.choose(
-                "This model would not be used",
-                f"<b>{html.escape(nice)}</b> ({size_txt}) is smaller than "
-                f"<b>{html.escape(short_name(best['name']))}</b> ({human_size(best['size'])}), "
-                "the model you use now.<br><br>"
-                "The whole Skorpion suite always uses the installed model with the <b>most parameters</b>, so "
-                f"{html.escape(nice)} would never be used while {html.escape(bigger_txt)} "
-                "is installed.<br><br>"
-                f"<b>Replace</b> downloads {html.escape(nice)} and then removes "
-                f"{html.escape(bigger_txt)}.",
-                [("Replace", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
-                 ("Download anyway", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
-                 ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)],
-                QtWidgets.QMessageBox.Icon.Warning)
-            if answer == 0:
-                replace = bigger
-            elif answer != 1:
-                return
-        else:
-            others = ", ".join(short_name(m["name"]) for m in models)
-            bigger_note = ("It is bigger than what you have, so the suite will switch to it."
-                           if size else "Its size is unknown: the suite will use it only if "
-                           "it is bigger than the installed models.")
-            if self.choose(
-                    "Download",
-                    f"Download <b>{html.escape(nice)}</b> ({size_txt})?<br><br>{bigger_note}"
-                    "<br><br>The Skorpion suite always uses only the model with the most parameters: keeping "
-                    f"{html.escape(others)} too is useless, you will be offered to remove "
-                    "it when the download is done.",
-                    [("Download", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
-                     ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
-                return
+        if self.choose("Download", f"Download <b>{html.escape(nice)}</b> ({size_txt})?",
+                       [("Download", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
+                        ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
+            return
         self.start_action(job_pull, full_name(name), cancellable=True, title="Download failed",
-                          done=lambda n, r=replace: self._downloaded(n, r))
+                          done=self._downloaded)
 
-    def _downloaded(self, name, replace):
-        QtCore.QTimer.singleShot(0, lambda: self._after_download(name, replace))
+    def _downloaded(self, name):
+        QtCore.QTimer.singleShot(0, lambda: self._after_download(name))
 
-    def _after_download(self, name, replace):
+    def _after_download(self, name):
         if self.busy_job:
-            QtCore.QTimer.singleShot(50, lambda: self._after_download(name, replace))
+            QtCore.QTimer.singleShot(50, lambda: self._after_download(name))
             return
-        if replace:
-            self.start_action(job_delete, replace, title="Remove failed")
-            return
-        # read the new list, then offer to drop the models that are no longer used
-        self.start_side(lambda job: read_state(),
-                        done=lambda st, n=name: self._offer_cleanup(st, n))
+        self.start_side(lambda job: read_state(), done=lambda st, n=name: self._announce(st, n))
 
-    def _offer_cleanup(self, st, name):
+    def _announce(self, st, name):
         self._got_state(st)
-        best = best_model(st["models"])
-        if not best or best["name"] != name:
-            if best and len(st["models"]) > 1:
-                self.info("Downloaded", f"{short_name(name)} is installed, but "
-                          f"{short_name(best['name'])} is bigger, so the suite keeps using "
-                          f"{short_name(best['name'])}.")
-            return
-        unused = [m for m in st["models"] if m["name"] != name]
-        if not unused:
-            self.info("Downloaded", f"{short_name(name)} is ready. The Skorpion apps use it now.")
-            return
-        listed = "<br>".join(f"•  {html.escape(short_name(m['name']))}  ({human_size(m['size'])})"
-                             for m in unused)
-        if self.choose("Downloaded",
-                       f"<b>{html.escape(short_name(name))}</b> is ready and the Skorpion apps "
-                       f"use it now.<br><br>These models are no longer used:<br>{listed}<br><br>"
-                       f"Remove them to free {human_size(sum(m['size'] for m in unused))}?",
-                       [("Remove them", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
-                        ("Keep them", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) == 0:
-            self.start_action(job_delete, [m["name"] for m in unused], title="Remove failed")
+        entry = next((m for m in st["models"] if m["name"] == name), {"name": name})
+        if model_kind(entry) == "embedding":
+            text = (f"{short_name(name)} is installed. Apps that search by meaning and are set to "
+                    "Automatic use the biggest embedding model; to give it to one app, choose it "
+                    "in the APPS tab.")
+        else:
+            best = best_model(st["models"])
+            auto = (" It is now the Automatic model, used by the apps set to Automatic."
+                    if best and best["name"] == name else "")
+            text = f"{short_name(name)} is installed.{auto} To give it to one app, choose it in the APPS tab."
+        self.info("Downloaded", text)
 
     # ── models: remove ─────────────────────────────────────────────────────
     def request_remove(self, name):
         if self.busy_job or not self._can_manage_models():
             return
         models = self.state["models"]
-        best = best_model(models)
         size = next((m["size"] for m in models if m["name"] == name), 0)
+        users = self._model_users(self.state).get(name, [])
         rest = [m for m in models if m["name"] != name]
-        if len(rest) == 0:
-            effect = ("It is your only model: the SKAI features of the Skorpion apps stop "
-                      "working until you download another one.")
-        elif best and best["name"] == name:
-            nxt = best_model(rest)
-            effect = (f"It is the model in use: the suite will switch to "
-                      f"<b>{html.escape(short_name(nxt['name']))}</b>.")
+        if users:
+            if any(model_kind(m) == model_kind({"name": name}) for m in rest):
+                effect = (f"Used now by {html.escape(', '.join(users))}: they switch to Automatic "
+                          "(the installed model with the most parameters).")
+            else:
+                effect = (f"Used now by {html.escape(', '.join(users))}: with no other model of this "
+                          "kind, their SKAI features stop working until you download one.")
         else:
-            effect = "It is not the model in use, so nothing changes for the Skorpion apps."
+            effect = "No app uses it now."
         if self.choose("Remove model",
                        f"Remove <b>{html.escape(short_name(name))}</b> ({human_size(size)})?"
                        f"<br><br>It is deleted from disk: to use it again it has to be "
@@ -1883,7 +2144,8 @@ class SkaiManager(QtWidgets.QWidget):
                        [("Remove", QtWidgets.QMessageBox.ButtonRole.DestructiveRole),
                         ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)],
                        QtWidgets.QMessageBox.Icon.Warning) == 0:
-            self.start_action(job_delete, [name], title="Remove failed")
+            self.start_action(job_delete, [name], title="Remove failed",
+                              done=lambda _r, n=name: forget_model(n))
 
     # ── models: search ─────────────────────────────────────────────────────
     def search(self):
@@ -1942,7 +2204,7 @@ class SkaiManager(QtWidgets.QWidget):
                     text += "\n" + r["desc"]
             item = QtWidgets.QListWidgetItem(text)
             if not r.get("exact") and "embedding" in [c.lower() for c in r["caps"]]:
-                item.setToolTip("Embedding model: it can't chat, the SKAI features can't use it.")
+                item.setToolTip("Embedding model: it can't chat; apps use it to search by meaning.")
             self.results.addItem(item)
         self.results.show()
         self.results.setCurrentRow(0)
@@ -1961,15 +2223,14 @@ class SkaiManager(QtWidgets.QWidget):
         title = f"Versions of {r['name']} (bigger = better answers, but more RAM and disk). " \
                 "Click one to download it."
         if "embedding" in caps:
-            title = (f"{r['name']} is an embedding model: it can't chat, so the SKAI features "
-                     "can't use it.")
+            title = (f"{r['name']} is an embedding model: it can't chat; the apps that search by "
+                     "meaning can use it. Click a version to download it.")
         self.variant_title.setText(title)
         for t in tags:
             b = button(t.split(":", 1)[1] if ":" in t and not r.get("exact") else t, "variant",
                        lambda _=False, n=t: self.request_download(n))
             b.setToolTip(f"Download {t}")
-            b.setEnabled(self._can_manage_models() and self.busy_job is None
-                         and "embedding" not in caps)
+            b.setEnabled(self._can_manage_models() and self.busy_job is None)
             self.variant_row.addWidget(b)
         self.variant_row.addStretch()
         self.variant_box.show()
@@ -1980,10 +2241,6 @@ class SkaiManager(QtWidgets.QWidget):
         lbl.setText(text)
         lbl.setProperty("tone", tone)
         repolish(lbl)
-
-    def _embed_installed(self, st):
-        names = {m["name"] for m in st.get("models", [])} if not st.get("remote_on") else set()
-        return full_name(self.embed_combo.currentData()) in names
 
     def _fill_setup(self, st):
         if not st:
@@ -2011,14 +2268,10 @@ class SkaiManager(QtWidgets.QWidget):
             self._tone(self.row_model.state_label,
                        "NONE" if st["api"] else "—", "off" if st["api"] else "")
 
-        installed = self._embed_installed(st)
-        embeds = [short_name(m["name"]) for m in st["models"]
-                  if any(full_name(t) == m["name"] for t, _ in EMBED_MODELS)] if not st["remote_on"] else []
+        embeds = [short_name(m["name"]) for m in skai_settings.embed_models(st["models"])]
         self._tone(self.row_embed.state_label,
                    ", ".join(embeds) if embeds else ("NONE" if st["api"] else "—"),
                    "ok" if embeds else ("off" if st["api"] else ""))
-        self.btn_embed_get.setVisible(not installed)
-        self.btn_embed_remove.setVisible(installed)
 
         g = st["group"]
         if not g["exists"]:
@@ -2060,10 +2313,6 @@ class SkaiManager(QtWidgets.QWidget):
         remote = st.get("remote_on", False)
         self.btn_ollama_install.setEnabled(idle and not remote)
         self.btn_ollama_uninstall.setEnabled(idle and not remote)
-        models_ok = self._can_manage_models() and idle
-        self.embed_combo.setEnabled(idle)
-        self.btn_embed_get.setEnabled(models_ok)
-        self.btn_embed_remove.setEnabled(models_ok)
         self.btn_group.setEnabled(idle)
         for b in (self.btn_fox_install, self.btn_fox_file, self.btn_fox_remove):
             b.setEnabled(idle)
@@ -2100,7 +2349,7 @@ class SkaiManager(QtWidgets.QWidget):
             self.info("Ollama installed",
                       "Ollama is installed and running. Now download a model in the MODELS tab: "
                       "the SKAI features work once a model is there.")
-            self.tabs.setCurrentIndex(0)
+            self.tabs.setCurrentIndex(self.models_index)
 
     def uninstall_ollama(self):
         st = self.state
@@ -2125,24 +2374,6 @@ class SkaiManager(QtWidgets.QWidget):
             return
         self.start_action(job_uninstall_ollama, password, choice == 0,
                           title="Could not uninstall Ollama")
-
-    def download_embedding(self):
-        if self.busy_job or not self._can_manage_models():
-            return
-        tag = self.embed_combo.currentData()
-        self.start_action(job_pull, tag, cancellable=True, title=f"Could not download {tag}")
-
-    def remove_embedding(self):
-        if self.busy_job or not self._can_manage_models():
-            return
-        name = full_name(self.embed_combo.currentData())
-        if self.choose("Remove the embedding model",
-                       f"Delete <b>{html.escape(short_name(name))}</b> from disk?<br><br>SKAI then "
-                       "searches your notes by their words only, until you download one again.",
-                       [("Remove", QtWidgets.QMessageBox.ButtonRole.DestructiveRole),
-                        ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
-            return
-        self.start_action(job_delete, [name], title=f"Could not remove {name}")
 
     def toggle_group(self):
         st = self.state
@@ -2264,7 +2495,7 @@ class SkaiManager(QtWidgets.QWidget):
         best = best_model(res["models"])
         if best:
             text = (f"✓  Ollama {res['version']} answers on {host}:{port}, with "
-                    f"{len(res['models'])} model(s). The Skorpion apps would use "
+                    f"{len(res['models'])} model(s). Apps set to Automatic would use "
                     f"{short_name(best['name'])} ({human_size(best['size'])}).")
             self.remote_result.setObjectName("ok")
         else:
