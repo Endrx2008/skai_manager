@@ -97,7 +97,15 @@ OLLAMA_HOME = "/usr/share/ollama"   # user 'ollama' and the downloaded models
 SKAI_GROUP = "skai"                 # created by sk_notes; its members' apps may write SKAI_ Memory
 SKAIFOX_PACKAGE = "skaifox-memory"  # SKAI_ Memory host of SKAI for Firefox
 SKAIFOX_RELEASE_API = "https://api.github.com/repos/Endrx2008/skaifox/releases/latest"
-SKAIFOX_DEB = re.compile(r"skaifox-memory_[\w.~+-]+_all\.deb")
+# skaifox-memory in the skaifox release: one package per package system
+SKAIFOX_ASSETS = {
+    "apt": re.compile(r"skaifox-memory_[\w.~+-]+_all\.deb"),                   # Debian: Cinnamon, Lite
+    "pacman": re.compile(r"skaifox-memory-[\w.~+-]+-any\.pkg\.tar\.(?:zst|xz)"),  # Arch: Mantis
+}
+SKAIFOX_FILE_FILTER = {
+    "apt": "skaifox-memory package (skaifox-memory_*_all.deb)",
+    "pacman": "skaifox-memory package (skaifox-memory-*-any.pkg.tar.zst *.pkg.tar.xz)",
+}
 
 # The embedding models of the wizard's add-on page (same order and texts)
 EMBED_MODELS = [
@@ -408,18 +416,39 @@ def group_state():
     return {"exists": True, "member": user in g.gr_mem, "session": g.gr_gid in os.getgroups()}
 
 
+def package_system():
+    """The package system skaifox-memory is installed with: 'apt' (Debian editions), 'pacman'
+    (Mantis, Arch) or '' (neither: SKAI Manager can't install it here)."""
+    if shutil.which("apt-get") and shutil.which("dpkg-query"):
+        return "apt"
+    if shutil.which("pacman"):
+        return "pacman"
+    return ""
+
+
+def package_version(system, package):
+    """Installed version of a package ('' when it is not installed)."""
+    if system == "apt":
+        rc, out = run(["dpkg-query", "-W", "-f=${Status}|${Version}", package], timeout=10)
+        if rc == 0 and "|" in out:
+            status, v = out.rsplit("|", 1)
+            if status.strip().endswith("installed") and "not-installed" not in status:
+                return v.strip()
+    elif system == "pacman":
+        rc, out = run(["pacman", "-Q", package], timeout=10)   # "skaifox-memory 1.9.0-1"
+        parts = out.split()
+        if rc == 0 and len(parts) == 2 and parts[0] == package:
+            return parts[1]
+    return ""
+
+
 def skaifox_state():
     """SKAI_ Memory host of SKAI for Firefox: {'version': installed version or '',
-    'firefox': Firefox is installed, 'apt': this system installs .deb packages}."""
-    rc, out = run(["dpkg-query", "-W", "-f=${Status}|${Version}", SKAIFOX_PACKAGE], timeout=10)
-    version = ""
-    if rc == 0 and "|" in out:
-        status, v = out.rsplit("|", 1)
-        version = v.strip() if status.strip().endswith("installed") and \
-            "not-installed" not in status else ""
-    return {"version": version,
+    'firefox': Firefox is installed, 'system': package_system()}."""
+    system = package_system()
+    return {"version": package_version(system, SKAIFOX_PACKAGE),
             "firefox": bool(shutil.which("firefox") or shutil.which("firefox-esr")),
-            "apt": bool(shutil.which("apt-get") and shutil.which("dpkg-query"))}
+            "system": system}
 
 
 def read_state():
@@ -944,47 +973,70 @@ def job_group(job, password, join):
     return join
 
 
-def job_skaifox_install(job, password, deb_path=None):
-    """Installs (or replaces) skaifox-memory: from the latest skaifox release, or from a .deb
-    file chosen by the user (no Internet needed)."""
+def _package_suffix(name):
+    """'.deb', '.pkg.tar.zst' or '.pkg.tar.xz': kept on temporary copies of a package."""
+    for suffix in (".pkg.tar.zst", ".pkg.tar.xz", ".deb"):
+        if name.endswith(suffix):
+            return suffix
+    return ""
+
+
+def job_skaifox_install(job, password, pkg_path=None):
+    """Installs (or replaces) skaifox-memory with this system's package manager: from the latest
+    skaifox release, or from a package file chosen by the user (no Internet needed)."""
+    system = package_system()
+    if not system:
+        raise RuntimeError("This system has neither apt nor pacman, so SKAI Manager can't install "
+                           "skaifox-memory. From the skaifox repository: sudo sh native/install.sh")
+    pattern = SKAIFOX_ASSETS[system]
+    kind = "a .deb package" if system == "apt" else "an Arch package (.pkg.tar.zst)"
     tmp = None
     try:
-        if not deb_path:
+        if not pkg_path:
             job.report(None, "Reading the latest skaifox release…")
             try:
                 r = requests.get(SKAIFOX_RELEASE_API, timeout=20,
                                  headers={"Accept": "application/vnd.github+json"})
                 r.raise_for_status()
-                url = next(a["browser_download_url"] for a in r.json().get("assets", [])
-                           if SKAIFOX_DEB.fullmatch(a.get("name", "")))
+                asset = next(a for a in r.json().get("assets", [])
+                             if pattern.fullmatch(a.get("name", "")))
             except StopIteration:
-                raise RuntimeError("The latest skaifox release has no skaifox-memory package.")
+                raise RuntimeError(f"The latest skaifox release has no skaifox-memory as {kind}.")
             except Exception as e:
                 raise RuntimeError("Could not read the skaifox release: check the Internet "
                                    f"connection, or install from a file.\n\n{e}")
             job.report(None, "Downloading skaifox-memory…")
-            fd, tmp = tempfile.mkstemp(prefix="skaifox-memory-", suffix="_all.deb")
-            with os.fdopen(fd, "wb") as f, requests.get(url, timeout=60, stream=True) as d:
+            fd, tmp = tempfile.mkstemp(prefix="skaifox-memory-", suffix=_package_suffix(asset["name"]))
+            with os.fdopen(fd, "wb") as f, \
+                    requests.get(asset["browser_download_url"], timeout=60, stream=True) as d:
                 d.raise_for_status()
                 for chunk in d.iter_content(65536):
                     f.write(chunk)
-            deb_path = tmp
-        elif not SKAIFOX_DEB.fullmatch(os.path.basename(deb_path)):
-            raise RuntimeError(f"{os.path.basename(deb_path)} is not a skaifox-memory package "
-                               "(skaifox-memory_<version>_all.deb).")
+            pkg_path = tmp
+        elif not pattern.fullmatch(os.path.basename(pkg_path)):
+            example = ("skaifox-memory_<version>_all.deb" if system == "apt"
+                       else "skaifox-memory-<version>-any.pkg.tar.zst")
+            raise RuntimeError(f"{os.path.basename(pkg_path)} is not a skaifox-memory package "
+                               f"for this system ({example}).")
         # apt reads the file as the user _apt: a copy in /tmp everybody can read
-        fd, staged = tempfile.mkstemp(prefix="skaifox-memory-", suffix="_all.deb", dir="/tmp")
+        fd, staged = tempfile.mkstemp(prefix="skaifox-memory-", dir="/tmp",
+                                      suffix=_package_suffix(os.path.basename(pkg_path)))
         os.close(fd)
-        shutil.copyfile(deb_path, staged)
+        shutil.copyfile(pkg_path, staged)
         os.chmod(staged, 0o644)
+        if system == "apt":
+            argv = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive",
+                    "apt-get", "install", "-y", "--reinstall", staged]
+        else:
+            argv = ["sudo", "pacman", "-U", "--noconfirm", staged]
         try:
             job.report(None, "Installing skaifox-memory…")
-            rc, out = run_stream(job, ["sudo", "env", "DEBIAN_FRONTEND=noninteractive",
-                                       "apt-get", "install", "-y", "--reinstall", staged], password)
+            rc, out = run_stream(job, argv, password)
         finally:
             os.remove(staged)
         if rc != 0:
-            raise RuntimeError(f"apt-get install failed (exit {rc}):\n{out}")
+            tool = "apt-get install" if system == "apt" else "pacman -U"
+            raise RuntimeError(f"{tool} failed (exit {rc}):\n{out}")
         return True
     finally:
         if tmp:
@@ -996,6 +1048,11 @@ def job_skaifox_install(job, password, deb_path=None):
 
 def job_skaifox_remove(job, password):
     job.report(None, "Removing skaifox-memory…")
+    if package_system() == "pacman":
+        rc, out = run_stream(job, ["sudo", "pacman", "-R", "--noconfirm", SKAIFOX_PACKAGE], password)
+        if rc != 0:
+            raise RuntimeError(f"pacman -R failed (exit {rc}):\n{out}")
+        return True
     rc, out = run_stream(job, ["sudo", "env", "DEBIAN_FRONTEND=noninteractive",
                                "apt-get", "remove", "-y", SKAIFOX_PACKAGE], password)
     if rc != 0:
@@ -1702,14 +1759,15 @@ class SkaiManager(QtWidgets.QWidget):
             lay, "Memory link of SKAI for Firefox  ·  skaifox-memory",
             "A small helper program that lets the SKAI extension of Firefox read and write SKAI_ "
             "Memory. Install and Replace take the newest one from the skaifox release on GitHub; "
-            "From a file installs a skaifox-memory_<version>_all.deb you already have (no Internet). "
+            "From a file installs a skaifox-memory package you already have, .deb on Debian or "
+            ".pkg.tar.zst on Arch (no Internet). "
             "Restart Firefox afterwards.")
         self.btn_fox_install = self._setup_button(
             self.row_fox, "INSTALL", "primary", lambda: self.install_skaifox(False),
             "Download skaifox-memory from the latest skaifox release and install it")
         self.btn_fox_file = self._setup_button(
             self.row_fox, "FROM A FILE…", "secondary", lambda: self.install_skaifox(True),
-            "Install a skaifox-memory .deb file from this computer")
+            "Install a skaifox-memory package file from this computer")
         self.btn_fox_remove = self._setup_button(
             self.row_fox, "REMOVE", "danger", self.remove_skaifox,
             "Uninstall skaifox-memory")
@@ -2334,8 +2392,8 @@ class SkaiManager(QtWidgets.QWidget):
         self.btn_group.setVisible(g["exists"])
 
         fox = st["skaifox"]
-        if not fox["apt"]:
-            self._tone(self.row_fox.state_label, "NOT AVAILABLE HERE (NO APT)", "off")
+        if not fox["system"]:
+            self._tone(self.row_fox.state_label, "NOT AVAILABLE HERE (NO APT OR PACMAN)", "off")
         elif fox["version"]:
             self._tone(self.row_fox.state_label, f"INSTALLED  v{fox['version']}", "ok")
         elif not fox["firefox"]:
@@ -2345,7 +2403,7 @@ class SkaiManager(QtWidgets.QWidget):
         self.btn_fox_install.setText("REPLACE  ·  LATEST" if fox["version"] else "INSTALL")
         self.btn_fox_remove.setVisible(bool(fox["version"]))
         for b in (self.btn_fox_install, self.btn_fox_file):
-            b.setVisible(fox["apt"])
+            b.setVisible(bool(fox["system"]))
 
         cfg = st["remote_cfg"]
         if st["remote_on"]:
@@ -2444,13 +2502,13 @@ class SkaiManager(QtWidgets.QWidget):
 
     def install_skaifox(self, from_file):
         st = self.state
-        if self.busy_job or not st or not st["skaifox"]["apt"]:
+        if self.busy_job or not st or not st["skaifox"]["system"]:
             return
         path = None
         if from_file:
             path, _f = QtWidgets.QFileDialog.getOpenFileName(
                 self, "Choose the skaifox-memory package", str(pathlib.Path.home()),
-                "skaifox-memory package (skaifox-memory_*_all.deb)")
+                SKAIFOX_FILE_FILTER[st["skaifox"]["system"]])
             if not path:
                 return
         password = self._setup_password("install skaifox-memory")

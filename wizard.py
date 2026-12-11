@@ -698,7 +698,7 @@ class SetupWorker(QObject):
 
         job.report(35, "Memory link of SKAI for Firefox…")
         fox = skm.skaifox_state()
-        if fox["firefox"] and fox["apt"] and not fox["version"]:
+        if fox["firefox"] and fox["system"] and not fox["version"]:
             try:
                 skm.job_skaifox_install(job, self.password)
             except Exception as e:
