@@ -45,8 +45,9 @@ already have newer updates: they reach Skorpion OS with its next version.
   - **Setup**: everything the wizard installs can be installed, replaced or removed here, also after
     the wizard deleted itself or when there was no Internet during it: Ollama (install, replace with
     the latest version, uninstall keeping or deleting the models), the embedding model, the SKAI_ Memory
-    access (group `skai`) and `skaifox-memory` (from the latest skaifox release, or from a `.deb` file
-    without Internet). When Ollama is missing SKAI Manager opens on this tab.
+    access (group `skai`) and `skaifox-memory` (from the latest skaifox release, or from a package
+    file without Internet: `.deb` on Debian, `.pkg.tar.zst` on Arch; it uses apt or pacman, whichever
+    the system has). When Ollama is missing SKAI Manager opens on this tab.
   - It is also in the launcher (and in the Cinnamon menu): `skorpion-skai-manager.desktop`, installed in
     `~/.local/share/applications/`.
   - Light and dark theme shared with the launcher, the guide and sk_notes: switched in one of them,
