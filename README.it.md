@@ -51,7 +51,8 @@ successiva.
     qui, anche dopo che la procedura si è cancellata o se durante la procedura non c'era Internet: Ollama
     (installa, sostituisci con l'ultima versione, disinstalla tenendo o cancellando i modelli), il modello
     di embedding, l'accesso a SKAI_ Memory (gruppo `skai`) e `skaifox-memory` (dall'ultima release di
-    skaifox, oppure da un file `.deb` senza Internet). Se Ollama manca, SKAI Manager si apre su questa scheda.
+    skaifox, oppure da un file del pacchetto senza Internet: `.deb` su Debian, `.pkg.tar.zst` su Arch;
+    usa apt o pacman, quello che c'è nel sistema). Se Ollama manca, SKAI Manager si apre su questa scheda.
   - È anche nel launcher (e nel menu di Cinnamon): `skorpion-skai-manager.desktop`, installato in
     `~/.local/share/applications/`.
   - Tema chiaro e scuro condiviso con launcher, guida e sk_notes: se lo cambi in uno, cambia subito in
