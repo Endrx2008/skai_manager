@@ -1681,6 +1681,7 @@ class SkaiSetupWindow(QMainWindow):
         overlay = WifiOverlay(self.centralWidget(), None if net is None else net["ssid"],
                               "" if net is None else net["security"], error)
         if not self._run_overlay(overlay):
+            log("Wi-Fi password request cancelled")
             return
         ssid, pwd = overlay.values()                 # the password is registered as a secret
         self._nm_action(nm_wifi_connect, ssid, pwd, net is None, label=ssid,
@@ -1722,15 +1723,18 @@ class SkaiSetupWindow(QMainWindow):
                 return
             if not res["ok"]:
                 if net is not None and not net["open"] and res["bad_secret"]:
+                    log(f"{label}: wrong password, or the network refused it", "ERR")
                     self._set_net_msg("")
                     self._wifi_clicked(dict(net, saved=False) if not net.get("hidden") else None,
                                        error="Wrong password, or the network refused it. Try again.")
                     return
                 first = (res["msg"].splitlines() or ["unknown error"])[-1]
+                log(f"{label}: not connected: {first}", "ERR")
                 self._set_net_msg(f"Could not connect to {label}: {first}", "error")
                 self._net_refresh()
                 return
             if not connect:
+                log(f"{label} turned on", "OK")
                 self._set_net_msg("")
                 self._net_refresh(rescan=True)
                 return
@@ -1739,11 +1743,14 @@ class SkaiSetupWindow(QMainWindow):
                 self._set_net_msg(f"✓ Connected to {label}. The network is saved in the system.", "ok")
                 QTimer.singleShot(1200, self._net_done)
             else:
+                log(f"Connected to {label} (saved in NetworkManager), but the Internet does not answer: "
+                    "local network only, or a login in the browser", "WARN")
                 self._set_net_msg(f"Connected to {label}, but the Internet does not answer: the network "
                                   "may need a login in the browser, or have no Internet.", "error")
                 self._net_refresh()
 
         def failed(msg):
+            log(f"{label}: not connected: {msg}", "ERR")
             self._set_net_busy(False)
             self._set_net_msg(f"Could not connect to {label}: {msg}", "error")
 
