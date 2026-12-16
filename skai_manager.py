@@ -45,6 +45,10 @@ import tempfile
 import pathlib
 import ipaddress
 import subprocess
+import shlex
+import logging
+import threading
+import traceback
 
 import requests
 
@@ -56,6 +60,138 @@ sys.path.insert(0, str(HERE))  # skcommon.py, skai_settings.py
 import skcommon  # noqa: E402
 import skai_settings  # noqa: E402
 from skcommon import PALETTES, FONT  # noqa: E402
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# ACTIVITY LOG
+# ──────────────────────────────────────────────────────────────────────────
+# Everything SKAI Manager and the setup wizard do (every command with its output, web requests,
+# actions and their progress) goes to their LOG panel (the gear in the header) and to a file in
+# LOG_DIR: manager.log keeps the history of every session, wizard.log the one of the wizard.
+# PASSWORDS NEVER GO THERE: every password the user types is registered with LOG.secret() the
+# moment it is read from its field, before anything uses it, and every line is cleaned of all of
+# them before it is kept, shown or written. sudo gets its password on stdin, never logged.
+LOG_DIR = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") / "skai"
+LOG_MASK = "••••••"
+
+
+class LogBus(QtCore.QObject):
+    line = Signal(str)       # emitted from any thread; a panel gets it in the UI thread
+
+
+class ActivityLog:
+    MAX_LINES = 5000          # kept in memory (the panel); the file keeps everything
+
+    def __init__(self, path, title):
+        self.path, self.title = pathlib.Path(path), title
+        self.lines = []
+        self.bus = None
+        self._secrets = set()
+        self._lock = threading.Lock()
+        self._file = None
+        self._pending = []           # lines written before the file was opened
+
+    def secret(self, text):
+        """Registers a password: from now on it never appears in the log."""
+        if text:
+            with self._lock:
+                self._secrets.add(text)
+                self._secrets.add(shlex.quote(text))
+
+    def redact(self, text):
+        with self._lock:
+            secrets = sorted(self._secrets, key=len, reverse=True)
+        for s in secrets:
+            text = text.replace(s, LOG_MASK)
+        return text
+
+    def open_file(self):
+        """Starts writing the file (appending: the old sessions stay) and the panel's signal."""
+        if self.bus is None:
+            self.bus = LogBus()
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.chmod(self.path, 0o600)
+            self._file = os.fdopen(fd, "a", encoding="utf-8", buffering=1)
+            self._file.write(f"\n===== {self.title} · {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+            with self._lock:
+                pending, self._pending = self._pending, []
+            for line in pending:
+                self._file.write(self.redact(line) + "\n")
+        except OSError as e:
+            self.write(f"Log file {self.path} not writable: {e}", "WARN")
+
+    def write(self, text, level="INFO"):
+        text = self.redact(str(text))
+        stamp = time.strftime("%H:%M:%S")
+        lines = [f"{stamp}  {level:<5} {part}" for part in (text.splitlines() or [""])]
+        with self._lock:
+            self.lines.extend(lines)
+            del self.lines[:-self.MAX_LINES]
+            if self._file is None:
+                self._pending.extend(lines)
+                del self._pending[:-self.MAX_LINES]
+            else:
+                try:
+                    self._file.write("\n".join(lines) + "\n")
+                except (OSError, ValueError):
+                    pass
+        if self.bus is not None:
+            self.bus.line.emit("\n".join(lines))
+
+
+LOG = ActivityLog(LOG_DIR / "manager.log", "SKAI Manager")   # the wizard puts its own in its place
+
+
+def log(text, level="INFO"):
+    LOG.write(text, level)
+
+
+def log_cmdline(argv):
+    """A command as text for the log, with the value after 'password' (nmcli) masked too."""
+    parts = [str(a) for a in argv]
+    for i, a in enumerate(parts[:-1]):
+        if a in ("password", "wifi-sec.psk", "802-11-wireless-security.psk"):
+            parts[i + 1] = LOG_MASK
+    return " ".join(shlex.quote(p) if p != LOG_MASK else p for p in parts)
+
+
+def log_clip(text, limit=4000):
+    return text if len(text) <= limit else text[:limit] + f"\n… ({len(text) - limit} more characters)"
+
+
+class _LogHandler(logging.Handler):
+    """Python logging (requests/urllib3: every web request) -> LOG."""
+
+    def emit(self, record):
+        try:
+            log(f"{record.name}: {record.getMessage()}", "NET" if record.name.startswith("urllib3")
+                else record.levelname[:5])
+        except Exception:
+            pass
+
+
+def install_log_hooks():
+    """Web requests, uncaught errors and Qt's messages go to LOG too."""
+    handler = _LogHandler()
+    for name in ("urllib3", "requests"):
+        lg = logging.getLogger(name)
+        lg.setLevel(logging.DEBUG)
+        lg.addHandler(handler)
+        lg.propagate = False
+
+    def excepthook(kind, value, tb):
+        log("Uncaught error:\n" + "".join(traceback.format_exception(kind, value, tb)), "ERR")
+        sys.__excepthook__(kind, value, tb)
+
+    def thread_excepthook(args):
+        log("Uncaught error in a thread:\n"
+            + "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)), "ERR")
+
+    sys.excepthook = excepthook
+    threading.excepthook = thread_excepthook
+    QtCore.qInstallMessageHandler(lambda _mode, _ctx, message: log(f"Qt: {message}", "QT"))
 
 # Wayland app_id: ~/.config/hypr/hyprland.lua matches it to float and center the window
 APP_ID = "skorpion-skai-manager"
@@ -195,14 +331,20 @@ def model_kind(model):
 
 
 def run(argv, timeout=30, input_text=None):
+    # input_text (the sudo password) is never logged
+    log(f"$ {log_cmdline(argv)}" + ("   (stdin hidden)" if input_text is not None else ""), "CMD")
+    start = time.time()
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
                            input=input_text)
-        return p.returncode, (p.stdout + p.stderr).strip()
+        rc, out = p.returncode, (p.stdout + p.stderr).strip()
     except FileNotFoundError:
-        return 127, f"{argv[0]} not found"
+        rc, out = 127, f"{argv[0]} not found"
     except subprocess.TimeoutExpired:
-        return 124, f"{' '.join(argv[:3])} timed out"
+        rc, out = 124, f"{' '.join(argv[:3])} timed out"
+    log(f"  → exit {rc}  ({time.time() - start:.1f}s)" + (f"\n{log_clip(out)}" if out else ""),
+        "OK" if rc == 0 else "ERR")
+    return rc, out
 
 
 def systemctl(*args, user=False):
@@ -573,6 +715,22 @@ def rank_models(index, text, n=8):
     return [(cand, entry) for _t, _l, cand, entry in scored[:n]]
 
 
+def library_entry(name):
+    """The entry of the Ollama library (from the suggestion list, once downloaded) called exactly
+    `name`, or None (not downloaded yet, a name with ':' or not in the library)."""
+    index = ModelCompleter.index
+    n = name.strip().lower()
+    if not index or not n or ":" in n:
+        return None
+    return next((e for e in index if e["name"].lower() == n), None)
+
+
+def library_versions(name):
+    """The versions (e.g. 1b, 3b, 8b) of the library model `name`; [] when unknown."""
+    entry = library_entry(name)
+    return list(entry["sizes"]) if entry else []
+
+
 def _in_order(q, c):
     """The letters of q appear in c in the same order ('lma' in 'llama3.1')."""
     it = iter(c)
@@ -854,6 +1012,8 @@ def run_stream(job, argv, password=None, timeout=1800):
     line to job.report. Returns (exit code, last lines of output)."""
     if argv[0] == "sudo":
         argv = ["sudo", "-n", *argv[1:]] if password is None else ["sudo", "-S", "-p", "", *argv[1:]]
+    log(f"$ {log_cmdline(argv)}" + ("   (stdin hidden)" if password is not None else "")
+        + "   (output in the progress lines)", "CMD")
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             stdin=subprocess.PIPE, text=True, bufsize=1)
     if password is not None:
@@ -870,8 +1030,11 @@ def run_stream(job, argv, password=None, timeout=1800):
         job.report(min(100, int(float(pct.group(1)))) if pct else None, line[:160])
         if time.time() > end:
             proc.kill()
+            log("  → timed out\n" + "\n".join(tail), "ERR")
             return 124, "\n".join(tail + ["(timed out)"])
     proc.wait()
+    log(f"  → exit {proc.returncode}" + (f"\n" + "\n".join(tail) if proc.returncode else ""),
+        "OK" if proc.returncode == 0 else "ERR")
     return proc.returncode, "\n".join(tail)
 
 
@@ -1074,9 +1237,17 @@ class Job(QtCore.QThread):
         self.fn, self.args = fn, args
         self.cancelled = False
         self.response = None
+        self._last_shape, self._last_pct = None, None
 
     def report(self, pct, text):
         self.progress.emit(pct, text)
+        # to the log too, without the hundreds of lines of a download: a line when the text says
+        # something new (not only new numbers), or when the percentage moved by 10
+        shape = re.sub(r"[\d.,]+", "#", text or "")
+        if shape != self._last_shape or (pct is not None and (self._last_pct is None
+                                                               or abs(pct - self._last_pct) >= 10)):
+            self._last_shape, self._last_pct = shape, pct
+            log((f"{int(pct)}%  " if pct is not None else "") + (text or ""))
 
     def cancel(self):
         self.cancelled = True
@@ -1090,12 +1261,15 @@ class Job(QtCore.QThread):
         try:
             result = self.fn(self, *self.args)
         except Cancelled:
+            log("Cancelled by the user", "WARN")
             self.failed.emit("")
             return
         except Exception as e:
             if self.cancelled:
+                log("Cancelled by the user", "WARN")
                 self.failed.emit("")
             else:
+                log(f"{getattr(self.fn, '__name__', 'job')} failed:\n{traceback.format_exc()}", "ERR")
                 self.failed.emit(str(e) or e.__class__.__name__)
             return
         self.done.emit(result)
@@ -1242,6 +1416,17 @@ QPushButton#danger {{ color: {c['red']}; }}
 QPushButton#danger:hover {{ border-color: {c['red']}; color: {c['red']}; }}
 QPushButton#variant {{ padding: 5px 12px; color: {c['blue']}; }}
 QPushButton#theme {{ padding: 6px 14px; font-size: 11px; }}
+QPushButton#gear {{ background-color: transparent; color: {c['dim']}; border: 1px solid {c['border']};
+    border-radius: 4px; padding: 2px 10px; font-size: 18px; }}
+QPushButton#gear:hover {{ border-color: {c['accent']}; color: {c['text']}; }}
+QPushButton#gear:checked {{ border-color: {c['accent']}; color: {c['accent']}; }}
+QToolTip {{ background-color: {c['bg2']}; color: {c['text']}; border: 1px solid {c['accent']};
+    padding: 4px 8px; font-size: 11px; }}
+QFrame#log_panel {{ background-color: {c['bg2']}; border: 1px solid {c['border']}; border-radius: 6px; }}
+QFrame#log_panel QLabel {{ background: transparent; }}
+QPlainTextEdit#log_view {{ background-color: {c['bg']}; color: {c['text']}; border: 1px solid {c['border']};
+    border-radius: 4px; font-family: {FONT}; font-size: 11px;
+    selection-background-color: {c['accent']}; selection-color: {c['on_accent']}; }}
 QPushButton#secondary:disabled, QPushButton#danger:disabled, QPushButton#variant:disabled,
 QPushButton#theme:disabled, QFrame#row QPushButton#danger:disabled {{
     color: {c['dim']}; border-color: {c['border']}; }}
@@ -1370,6 +1555,7 @@ class PasswordDialog(QtWidgets.QDialog):
 
     def _check(self):
         pwd = self.edit.text()
+        LOG.secret(pwd)        # before anything uses it: it never reaches the log
         if pwd:
             QtWidgets.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             ok = sudo_password_ok(pwd)
@@ -1416,6 +1602,10 @@ class SkaiManager(QtWidgets.QWidget):
         self.btn_refresh = button("↻  REFRESH", "theme", self.refresh)
         self.btn_refresh.setToolTip("Read the state again (F5)")
         header.addWidget(self.btn_refresh)
+        self.btn_log = button("⚙", "gear", self.toggle_log)     # same place as in the setup wizard
+        self.btn_log.setCheckable(True)
+        self.btn_log.setToolTip("Log  (Ctrl+L)")
+        header.addWidget(self.btn_log)
         self.btn_theme = button("", "theme", self.toggle_theme)
         self.btn_theme.setToolTip("Switch between the dark and the light theme (Ctrl+T)")
         header.addWidget(self.btn_theme)
@@ -1438,7 +1628,15 @@ class SkaiManager(QtWidgets.QWidget):
         self.remote_index = self.tabs.addTab(self._remote_tab(), "REMOTE PC")
         self.setup_index = self.tabs.addTab(self._setup_tab(), "SETUP")
         self._setup_shown = False     # opened by itself once when Ollama is missing
-        root.addWidget(self.tabs, 1)
+        self.tabs.currentChanged.connect(lambda i: log(f"Tab: {self.tabs.tabText(i)}"))
+        # the tabs, and on their right the LOG panel when it is open
+        body = QtWidgets.QHBoxLayout()
+        body.setSpacing(16)
+        body.addWidget(self.tabs, 2)
+        self.log_panel = self._log_panel()
+        self.log_panel.hide()
+        body.addWidget(self.log_panel, 1)
+        root.addLayout(body, 1)
 
         # progress of the running action
         self.progress_box = QtWidgets.QWidget()
@@ -1459,6 +1657,7 @@ class SkaiManager(QtWidgets.QWidget):
         root.addWidget(self.progress_box)
 
         QtGui.QShortcut(QtGui.QKeySequence("Ctrl+T"), self, self.toggle_theme)
+        QtGui.QShortcut(QtGui.QKeySequence("Ctrl+L"), self, self.toggle_log)
         QtGui.QShortcut(QtGui.QKeySequence("F5"), self, self.refresh)
         QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Q"), self, self.close)
 
@@ -1593,17 +1792,31 @@ class SkaiManager(QtWidgets.QWidget):
         lay.addWidget(label("FIND A MODEL BY NAME", "section"))
         lay.addWidget(label("Any model of the Ollama library (ollama.com/library), e.g. "
                             "llama3.2, mistral, gemma3, phi4, or an exact name such as "
-                            "qwen2.5:7b (write ':' to see the versions). Pick a suggestion with the "
-                            "arrows or the mouse, then Enter downloads it.", "small", wrap=True))
+                            "qwen2.5:7b. Pick a suggestion with the arrows or the mouse, then Enter: "
+                            "a model with more versions shows them under the field (1b, 3b, 8b…), "
+                            "click the one to download.", "small", wrap=True))
         self.search_edit = QtWidgets.QLineEdit()
         self.search_edit.setPlaceholderText("Model name…  (Enter to download it)")
         self.search_edit.returnPressed.connect(self.download_by_name)
         self.search_edit.textEdited.connect(lambda _t: QtCore.QTimer.singleShot(0, self._check_list))
+        self.search_edit.textEdited.connect(lambda _t: self.version_box.hide())
         self.suggest = ModelCompleter(self.search_edit)   # the suggestions are the only list
         self.suggest.picked.connect(lambda _name: self.download_by_name())
         lay.addWidget(self.search_edit)
         self.search_status = label("", "small", wrap=True)
         lay.addWidget(self.search_status)
+        # the versions of the chosen model, one button each (as in Skorpion OS 4.0)
+        self.version_box = QtWidgets.QWidget()
+        vl = QtWidgets.QVBoxLayout(self.version_box)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(6)
+        self.version_title = label("", "muted", wrap=True)
+        vl.addWidget(self.version_title)
+        self.version_row = QtWidgets.QHBoxLayout()
+        self.version_row.setSpacing(6)
+        vl.addLayout(self.version_row)
+        self.version_box.hide()
+        lay.addWidget(self.version_box)
         lay.addStretch()
         return self._scroll(page)
 
@@ -1783,6 +1996,59 @@ class SkaiManager(QtWidgets.QWidget):
         lay.addStretch()
         return self._scroll(page)
 
+    # ── log panel ──────────────────────────────────────────────────────────
+    LOG_PANEL_WIDTH = 440
+
+    def _log_panel(self):
+        panel = QtWidgets.QFrame()
+        panel.setObjectName("log_panel")
+        panel.setMinimumWidth(300)
+        lay = QtWidgets.QVBoxLayout(panel)
+        lay.setContentsMargins(14, 12, 14, 14)
+        lay.setSpacing(8)
+        top = QtWidgets.QHBoxLayout()
+        top.addWidget(label("⚙  LOG", "section"))
+        top.addStretch()
+        top.addWidget(button("Copy", "secondary", self._copy_log))
+        top.addWidget(button("✕", "secondary", self.toggle_log))
+        lay.addLayout(top)
+        path = str(LOG.path).replace(str(pathlib.Path.home()), "~", 1)
+        lay.addWidget(label(f"Live; the history of every session is in {path}. "
+                            "Passwords are never written.", "muted", wrap=True))
+        self.log_view = QtWidgets.QPlainTextEdit()
+        self.log_view.setObjectName("log_view")
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(ActivityLog.MAX_LINES)
+        self.log_view.setPlainText("\n".join(LOG.lines))
+        lay.addWidget(self.log_view, 1)
+        if LOG.bus is not None:
+            LOG.bus.line.connect(self._append_log)
+        return panel
+
+    @QtCore.Slot(str)
+    def _append_log(self, text):
+        bar = self.log_view.verticalScrollBar()
+        at_end = bar.value() >= bar.maximum() - 4     # the user scrolled up: leave the view there
+        self.log_view.appendPlainText(text)
+        if at_end:
+            bar.setValue(bar.maximum())
+
+    def toggle_log(self):
+        show = not self.log_panel.isVisible()
+        self.btn_log.setChecked(show)
+        if not (self.isMaximized() or self.isFullScreen()):
+            # the window grows by the panel instead of squeezing the tabs (and shrinks back)
+            self.resize(self.width() + (self.LOG_PANEL_WIDTH if show else -self.LOG_PANEL_WIDTH),
+                        self.height())
+        self.log_panel.setVisible(show)
+        if show:
+            QtCore.QTimer.singleShot(0, lambda: self.log_view.verticalScrollBar().setValue(
+                self.log_view.verticalScrollBar().maximum()))
+
+    def _copy_log(self):
+        QtWidgets.QApplication.clipboard().setText("\n".join(LOG.lines))
+        log("Log copied to the clipboard")
+
     # ── theme ──────────────────────────────────────────────────────────────
     def _apply_theme(self):
         QtWidgets.QApplication.instance().setStyleSheet(stylesheet(self.theme))
@@ -1790,6 +2056,7 @@ class SkaiManager(QtWidgets.QWidget):
 
     def toggle_theme(self):
         self.theme = "light" if self.theme == "dark" else "dark"
+        log(f"Theme: {self.theme}")
         skcommon.save_theme(self.theme)
         self._apply_theme()
 
@@ -1813,6 +2080,8 @@ class SkaiManager(QtWidgets.QWidget):
     def start_action(self, fn, *args, done=None, cancellable=False, title=""):
         if self.busy_job:
             return None
+        log(f"Action: {getattr(fn, '__name__', '?').replace('<lambda>', title or 'job')}"
+            + (f"  ({title})" if title else ""), "STEP")
         job = Job(fn, *args, parent=self)
         self.busy_job = job
         job.progress.connect(self._on_progress)
@@ -1839,9 +2108,11 @@ class SkaiManager(QtWidgets.QWidget):
 
     def _action_failed(self, title, msg):
         if msg:
+            log(f"{title or 'Error'}: {msg}", "ERR")
             self.warn(title or "Error", msg)
 
     def _action_finished(self):
+        log("Action finished")
         self.busy_job = None
         self.progress_box.hide()
         self.refresh()
@@ -1854,9 +2125,11 @@ class SkaiManager(QtWidgets.QWidget):
 
     # ── dialogs ────────────────────────────────────────────────────────────
     def warn(self, title, text):
+        log(f"Message “{title}”: {text}", "WARN")
         QtWidgets.QMessageBox.warning(self, title, text)
 
     def info(self, title, text):
+        log(f"Message “{title}”: {text}")
         QtWidgets.QMessageBox.information(self, title, text)
 
     def choose(self, title, text, buttons, icon=QtWidgets.QMessageBox.Icon.Question):
@@ -1872,7 +2145,9 @@ class SkaiManager(QtWidgets.QWidget):
         box.setEscapeButton(made[-1])
         box.exec()
         clicked = box.clickedButton()
-        return made.index(clicked) if clicked in made else None
+        answer = made.index(clicked) if clicked in made else None
+        log(f"Question “{title}”: " + (buttons[answer][0] if answer is not None else "closed"))
+        return answer
 
     def ask_password(self, reason):
         """None = no password needed, False = cancelled, else the password."""
@@ -1881,7 +2156,9 @@ class SkaiManager(QtWidgets.QWidget):
         dlg = PasswordDialog(self, reason)
         skcommon.prepare_window(dlg)
         if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            log("Password request cancelled")
             return False
+        log("Password accepted by sudo", "OK")
         return dlg.password
 
     # ── state ──────────────────────────────────────────────────────────────
@@ -1892,6 +2169,8 @@ class SkaiManager(QtWidgets.QWidget):
 
     def _got_state(self, st):
         self.state = st
+        if self.version_box.isVisible():            # a version just downloaded gets its ✓
+            self._show_versions(*self._versions_for, quiet=True)
         self.btn_refresh.setEnabled(True)
         remote = st["remote_on"]
         cfg = st["remote_cfg"]
@@ -2323,8 +2602,39 @@ class SkaiManager(QtWidgets.QWidget):
     # ── models: by name ────────────────────────────────────────────────────
     def download_by_name(self):
         name = self.search_edit.text().strip()
-        if name:
-            self.request_download(name)
+        if not name:
+            return
+        versions = library_versions(name)
+        if len(versions) > 1:          # more than one version: the user clicks the one to download
+            self._show_versions(name, versions)
+            return
+        self.version_box.hide()
+        self.request_download(name)
+
+    def _show_versions(self, name, versions, quiet=False):
+        self._versions_for = (name, versions)
+        if not quiet:
+            log(f"Versions of {name}: {', '.join(versions)}")
+        clear_layout(self.version_row)
+        entry = library_entry(name) or {}
+        if "embedding" in [c.lower() for c in entry.get("caps", [])]:
+            title = (f"{name} is an embedding model: it can't chat; the apps that search by meaning "
+                     "can use it. Click a version to download it.")
+        else:
+            title = (f"Versions of {name}: the number is the size in billions of parameters (bigger = "
+                     "better answers, but more RAM and disk). Click one to download it.")
+        self.version_title.setText(title)
+        installed = {m["name"] for m in (self.state or {}).get("models", [])}
+        for size in versions:
+            tag = f"{name}:{size}"
+            have = full_name(tag) in installed
+            b = button(size + ("  ✓" if have else ""), "variant",
+                       lambda _=False, t=tag: self.request_download(t))
+            b.setToolTip(f"{tag} is already installed" if have else f"Download {tag}")
+            b.setEnabled(self._can_manage_models() and self.busy_job is None)
+            self.version_row.addWidget(b)
+        self.version_row.addStretch()
+        self.version_box.show()
 
     def _check_list(self):
         """Says so when the suggestion list can't be shown (no Internet)."""
@@ -2749,6 +3059,11 @@ def main():
     QtGui.QGuiApplication.setDesktopFileName(APP_ID)
     if toggle_running_instance():
         sys.exit(0)
+    LOG.open_file()
+    install_log_hooks()
+    log(f"SKAI Manager started (user {getpass.getuser()}, Python {sys.version.split()[0]})")
+    if WIZARD.exists():
+        log("The setup wizard has not finished yet: only the “not yet” window")
     window = NotYet() if WIZARD.exists() else SkaiManager()
     server = listen_for_toggle(window)  # noqa: F841 (kept alive)
     skcommon.prepare_window(window)

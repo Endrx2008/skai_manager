@@ -77,11 +77,18 @@ successiva.
   - Le scelte della scheda App vanno in `~/.config/skorpion-suite/settings.json` (con l'indirizzo di
     Ollama e il modello automatico, locale o sul PC remoto); le app le leggono ogni volta che usano SKAI.
     L'estensione di Firefox le riceve tramite `~/.mozilla/managed-storage/skai@skorpion.json`.
+  - **Log**: l'ingranaggio in alto (o Ctrl + L), nello stesso punto della procedura guidata, apre il log
+    in tempo reale di tutto quello che fa SKAI Manager: azioni, ogni comando con il suo output, richieste
+    web, download, messaggi e risposte. La storia di ogni sessione resta in
+    `~/.local/state/skai/manager.log`, accanto a `wizard.log` della procedura. Le password non vengono
+    mai scritte.
 - **Nomi dei modelli** (procedura guidata e SKAI Manager): mentre scrivi il nome di un modello, sotto il
   campo si apre un breve elenco dei modelli della libreria di Ollama più simili a quello che scrivi
   (l'elenco viene da ollama.com/library, scaricato una volta sola). Scegline uno con le frecce o con il
-  mouse; scrivi `:` per vedere le versioni (`qwen2.5:7b`). Invio o un clic lo prendono: la procedura
-  guidata passa alla pagina successiva, SKAI Manager chiede se scaricarlo. Altrimenti dice *Model not
+  mouse, poi Invio o un clic. Un modello con più di una versione (es. `llama3.2`: 1b, 3b) mostra sotto il
+  campo un pulsante per versione, la dimensione in miliardi di parametri, come in Skorpion OS 4.0: clicca
+  quella che vuoi (va bene anche un nome esatto come `qwen2.5:7b`). Poi la procedura guidata passa alla
+  pagina successiva, SKAI Manager chiede se scaricarlo. Altrimenti dice *Model not
   found* o *No Internet connection* (anche quando l'elenco non si può mostrare).
 
 Internet serve per installare Ollama e scaricare i modelli; dopo, SKAI funziona offline.

@@ -71,11 +71,17 @@ already have newer updates: they reach Skorpion OS with its next version.
   - The choices of the Apps tab go to `~/.config/skorpion-suite/settings.json` (with the Ollama address
     and the Automatic model, local or on the remote PC); the apps read them each time they use SKAI.
     The Firefox extension gets them through `~/.mozilla/managed-storage/skai@skorpion.json`.
+  - **Log**: the gear in the header (or Ctrl + L), in the same place as in the wizard, opens the live
+    log of everything SKAI Manager does: actions, every command with its output, web requests,
+    downloads, messages and answers. The history of every session stays in
+    `~/.local/state/skai/manager.log`, next to the wizard's `wizard.log`. Passwords are never written.
 - **Model names** (setup wizard and SKAI Manager): while you type a model name, a short list of the
   Ollama library models most similar to it opens under the field (the list comes from
-  ollama.com/library, downloaded once). Pick one with the arrows or the mouse; write `:` to see the
-  versions (`qwen2.5:7b`). Enter or a click takes it: the wizard goes to the next page, SKAI Manager
-  asks whether to download it. Otherwise it says *Model not found* or *No Internet connection* (also
+  ollama.com/library, downloaded once). Pick one with the arrows or the mouse, then Enter or a click.
+  A model with more than one version (e.g. `llama3.2`: 1b, 3b) shows a button per version under the
+  field, the size in billions of parameters, as in Skorpion OS 4.0: click the one you want (an exact
+  name such as `qwen2.5:7b` works too). Then the wizard goes to the next page, SKAI Manager asks
+  whether to download it. Otherwise it says *Model not found* or *No Internet connection* (also
   when the list can't be shown).
 
 The internet is needed to install Ollama and to download models; after that SKAI works offline.

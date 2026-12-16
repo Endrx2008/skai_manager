@@ -14,13 +14,10 @@ import sys
 import os
 import re
 import getpass
-import logging
 import pathlib
-import shlex
 import shutil
 import socket
 import subprocess
-import threading
 import time
 import traceback
 
@@ -29,113 +26,8 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QProgressBar, QFrame, QLineEdit, QDialogButtonBox,
     QScrollArea, QSizePolicy, QPlainTextEdit, QCheckBox
 )
-from PySide6.QtCore import Qt, Signal, Slot, QObject, QThread, QEventLoop, QTimer, qInstallMessageHandler
+from PySide6.QtCore import Qt, Signal, Slot, QObject, QThread, QEventLoop, QTimer
 from PySide6.QtGui import QColor, QPalette, QGuiApplication, QKeySequence, QShortcut
-
-
-# ─────────────────────────── LOG ────────────────────────────
-# Everything the wizard does (screens, choices, every command it runs with its output, web
-# requests, the install steps) goes to the LOG panel (the gear in the header) and to LOG_FILE,
-# which stays after the wizard has deleted itself. PASSWORDS NEVER GO THERE: every password the
-# user types (sudo, Wi-Fi) is registered with LOG.secret() the moment it is read from its field,
-# before anything uses it, and every log line is cleaned of all of them before it is kept, shown
-# or written. sudo gets its password on stdin, which is never logged.
-LOG_FILE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") \
-    / "skai" / "wizard.log"
-_MASK = "••••••"
-
-
-class _LogBus(QObject):
-    line = Signal(str)       # emitted from any thread; the panel gets it in the UI thread
-
-
-class WizardLog:
-    MAX_LINES = 5000
-
-    def __init__(self):
-        self.lines = []
-        self.bus = None
-        self._secrets = set()
-        self._lock = threading.Lock()
-        self._file = None
-        self._pending = []           # lines written before the file was opened
-
-    def secret(self, text):
-        """Registers a password: from now on it never appears in the log."""
-        if text:
-            with self._lock:
-                self._secrets.add(text)
-                self._secrets.add(shlex.quote(text))
-
-    def redact(self, text):
-        with self._lock:
-            secrets = sorted(self._secrets, key=len, reverse=True)
-        for s in secrets:
-            text = text.replace(s, _MASK)
-        return text
-
-    def open_file(self):
-        try:
-            LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            os.chmod(LOG_FILE, 0o600)
-            self._file = os.fdopen(fd, "a", encoding="utf-8", buffering=1)
-            self._file.write(f"\n===== SKAI setup wizard · {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
-            with self._lock:
-                pending, self._pending = self._pending, []
-            for line in pending:
-                self._file.write(self.redact(line) + "\n")
-        except OSError as e:
-            self.write(f"Log file {LOG_FILE} not writable: {e}", "WARN")
-
-    def write(self, text, level="INFO"):
-        text = self.redact(str(text))
-        stamp = time.strftime("%H:%M:%S")
-        lines = [f"{stamp}  {level:<5} {part}" for part in (text.splitlines() or [""])]
-        with self._lock:
-            self.lines.extend(lines)
-            del self.lines[:-self.MAX_LINES]
-            if self._file is None:
-                self._pending.extend(lines)
-                del self._pending[:-self.MAX_LINES]
-            else:
-                try:
-                    self._file.write("\n".join(lines) + "\n")
-                except (OSError, ValueError):
-                    pass
-        if self.bus is not None:
-            self.bus.line.emit("\n".join(lines))
-
-
-LOG = WizardLog()
-
-
-def log(text, level="INFO"):
-    LOG.write(text, level)
-
-
-class _LogHandler(logging.Handler):
-    """Python logging (requests/urllib3: every web request the wizard makes) -> LOG."""
-
-    def emit(self, record):
-        try:
-            LOG.write(f"{record.name}: {record.getMessage()}", "NET" if record.name.startswith("urllib3")
-                      else record.levelname[:5])
-        except Exception:
-            pass
-
-
-def _cmdline(argv):
-    """The command as text for the log, with the value after 'password' (nmcli) masked too."""
-    parts = [str(a) for a in argv]
-    for i, a in enumerate(parts[:-1]):
-        if a in ("password", "wifi-sec.psk", "802-11-wireless-security.psk"):
-            parts[i + 1] = _MASK
-    return " ".join(shlex.quote(p) if p != _MASK else p for p in parts)
-
-
-def _clip(text, limit=4000):
-    return text if len(text) <= limit else text[:limit] + f"\n… ({len(text) - limit} more characters)"
 
 
 # ─────────────────────────── COLORS ────────────────────────────
@@ -146,48 +38,15 @@ from skcommon import PALETTES as _SK_PALETTES, load_theme, save_theme, watch_the
 import skai_manager as skm  # noqa: E402  pylint: disable=wrong-import-position
 
 
-def _install_log_hooks():
-    """Every command SKAI Manager's jobs run (they all go through skm.run / skm.run_stream; sudo
-    included, whose password goes on stdin and is never logged) and every web request goes to LOG."""
-    orig_run, orig_stream = skm.run, skm.run_stream
-
-    def run(argv, *args, **kwargs):
-        hidden = kwargs.get("input_text", args[1] if len(args) >= 2 else None) is not None
-        log(f"$ {_cmdline(argv)}" + ("   (stdin hidden)" if hidden else ""), "CMD")
-        start = time.time()
-        rc, out = orig_run(argv, *args, **kwargs)
-        log(f"  → exit {rc}  ({time.time() - start:.1f}s)" + (f"\n{_clip(out)}" if out else ""),
-            "OK" if rc == 0 else "ERR")
-        return rc, out
-
-    def run_stream(job, argv, password=None, timeout=1800):
-        log(f"$ {_cmdline(argv)}" + ("   (stdin hidden)" if password is not None else ""), "CMD")
-        rc, out = orig_stream(job, argv, password, timeout)
-        log(f"  → exit {rc}" + (f"\n{_clip(out)}" if rc != 0 and out else ""), "OK" if rc == 0 else "ERR")
-        return rc, out
-
-    skm.run, skm.run_stream = run, run_stream
-
-    handler = _LogHandler()
-    for name in ("urllib3", "requests"):
-        lg = logging.getLogger(name)
-        lg.setLevel(logging.DEBUG)
-        lg.addHandler(handler)
-        lg.propagate = False
-
-    def excepthook(kind, value, tb):
-        log("Uncaught error:\n" + "".join(traceback.format_exception(kind, value, tb)), "ERR")
-        sys.__excepthook__(kind, value, tb)
-
-    def thread_excepthook(args):
-        log(f"Uncaught error in a thread:\n"
-            + "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)), "ERR")
-
-    sys.excepthook = excepthook
-    threading.excepthook = thread_excepthook
+# The log is SKAI Manager's (skai_manager.py: every command, web request and job logs there),
+# written to its own file while the wizard runs. Passwords never reach it: see ActivityLog.
+LOG = skm.ActivityLog(skm.LOG_DIR / "wizard.log", "SKAI setup wizard")
+skm.LOG = LOG
+LOG_FILE = LOG.path
 
 
-_install_log_hooks()
+def log(text, level="INFO"):
+    LOG.write(text, level)
 
 # skcommon key -> the name this file uses
 _NAMES = {"BG": "bg", "BG2": "bg2", "ACCENT": "accent", "ACCENT2": "accent2", "TEXT": "text", "TEXT_DIM": "dim",
@@ -1262,6 +1121,7 @@ class SkaiSetupWindow(QMainWindow):
         self._selected_model_idx = _DEFAULT_MODEL_IDX  # index in MODELS, REMOTE_IDX or CUSTOM_IDX
         self._custom = None            # {"tag", "size"} of the model chosen by name
         self._search_text = ""         # what the user wrote in the by-name field
+        self._versions_for = None      # (name, versions) shown under the by-name field
         self._screen = None
         self._remote_text = ""         # what the user wrote on the remote PC page
         self._remote_ok = None         # (host, port, test result) of the last good TEST
@@ -1371,7 +1231,7 @@ class SkaiSetupWindow(QMainWindow):
         self._log_view = QPlainTextEdit()
         self._log_view.setObjectName("log_view")
         self._log_view.setReadOnly(True)
-        self._log_view.setMaximumBlockCount(WizardLog.MAX_LINES)
+        self._log_view.setMaximumBlockCount(skm.ActivityLog.MAX_LINES)
         self._log_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self._log_view.setPlainText("\n".join(LOG.lines))
         lay.addWidget(self._log_view, 1)
@@ -1971,9 +1831,9 @@ class SkaiSetupWindow(QMainWindow):
         self.content.addSpacing(4)
         self.content.addWidget(_label(
             "Any model of the Ollama library (ollama.com/library), e.g. llama3.2, mistral, gemma3, "
-            "phi4, or an exact name such as qwen2.5:7b (write ':' to see the versions). A list of "
-            "matching models opens while you type: pick one with the arrows or the mouse, then Enter "
-            "chooses it and goes to the next step.", "hint"))
+            "phi4, or an exact name such as qwen2.5:7b. A list of matching models opens while you "
+            "type: pick one with the arrows or the mouse, then Enter. A model with more versions "
+            "shows them under the field (1b, 3b, 8b…): click the one you want.", "hint"))
         self.content.addSpacing(6)
         self._search_edit = QLineEdit(self._search_text)
         self._search_edit.setPlaceholderText("Model name…  (Enter to choose it)")
@@ -1985,12 +1845,26 @@ class SkaiSetupWindow(QMainWindow):
         self.content.addSpacing(4)
         self._custom_lbl = _label("", "ok")
         self.content.addWidget(self._custom_lbl)
+        # the versions of the chosen model, one button each (as in Skorpion OS 4.0)
+        self._version_box = QWidget()
+        vl = QVBoxLayout(self._version_box)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(6)
+        self._version_title = _label("", "hint")
+        vl.addWidget(self._version_title)
+        self._version_row = QHBoxLayout()
+        self._version_row.setSpacing(6)
+        vl.addLayout(self._version_row)
+        self._version_box.hide()
+        self.content.addWidget(self._version_box)
         self.content.addSpacing(14)
 
         self._btn_confirm_model = _button("  Continue  →", "primary", self._model_chosen)
         self._buttons(self._btn_confirm_model, _button("← Back", "secondary", self._show_welcome))
 
         self._show_custom()
+        if self._versions_for:                  # a theme switch redraws the page: keep them
+            self._show_versions(*self._versions_for)
 
     def _chosen_in_view(self, area):
         frame = self._model_card_frames.get(self._selected_model_idx)
@@ -2025,6 +1899,8 @@ class SkaiSetupWindow(QMainWindow):
         """Keeps what the user writes (for a theme switch) and says so when the list of models
         can't be shown (no Internet)."""
         self._search_text = text
+        self._versions_for = None
+        self._version_box.hide()
         QTimer.singleShot(0, self._check_list)   # after the suggestion list has had its turn
 
     def _check_list(self):
@@ -2050,7 +1926,32 @@ class SkaiSetupWindow(QMainWindow):
         tag = self._search_edit.text().strip()
         if tag:
             self._search_text = tag
+            versions = skm.library_versions(tag)
+            if len(versions) > 1:      # more than one version: the user clicks the one to install
+                log(f"Versions of {tag}: {', '.join(versions)}")
+                self._show_versions(tag, versions)
+                return
             self._choose_custom(tag)
+
+    def _show_versions(self, name, versions):
+        self._versions_for = (name, versions)
+        self._clear_layout(self._version_row)
+        self._version_title.setText(
+            f"Versions of {name}: the number is the size in billions of parameters (bigger = better "
+            "answers, but more RAM and disk). Click the one to install.")
+        for size in versions:
+            tag = f"{name}:{size}"
+            b = _button(size, "variant", lambda _=False, t=tag: self._version_clicked(t))
+            b.setToolTip(f"Install {tag}")
+            self._version_row.addWidget(b)
+        self._version_row.addStretch()
+        self._version_box.show()
+
+    def _version_clicked(self, tag):
+        log(f"Version chosen: {tag}")
+        self._search_text = tag
+        self._search_edit.setText(tag)
+        self._choose_custom(tag)
 
     def _choose_custom(self, tag):
         """Checks on ollama.com that `tag` can be downloaded; if so it becomes the chosen text model
@@ -2585,12 +2486,8 @@ def main():
     app.setApplicationName("SKAI Setup")
     QGuiApplication.setDesktopFileName("skorpion-wizard")  # Wayland app_id
     apply_palette(app)
-    LOG.bus = _LogBus()
     LOG.open_file()
-
-    def qt_messages(_mode, _context, message):
-        log(f"Qt: {message}", "QT")
-    qInstallMessageHandler(qt_messages)
+    skm.install_log_hooks()
 
     win = SkaiSetupWindow()  # noqa: F841  (kept alive until the app quits)
     sys.exit(app.exec())
