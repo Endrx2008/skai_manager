@@ -13,6 +13,18 @@ already have newer updates: they reach Skorpion OS with its next version.
 
 - **SKAI setup wizard** (`wizard.py`, every edition): runs at first boot and installs, the first time
   and one choice per page, what SKAI Manager installs, with SKAI Manager's own steps and model lists:
+  - **Internet check**: before the first page (and again before installing) a ping to `1.1.1.1`
+    (Cloudflare; a connection to its port 443 when ping is filtered). With Internet the wizard goes on
+    as below.
+  - **No Internet**: a page to connect to a network, with the cable and the Wi-Fi networks (signal,
+    saved, open or locked, hidden network, Wi-Fi off). It uses NetworkManager (`nmcli`), so the network
+    is saved in the system and connects by itself at the next logins and after a reboot; it asks for
+    the sudo password only if NetworkManager wants it. *I have no connection* does what *Next time*
+    does. Connected to a network that has no way out to the Internet (only local, or one that wants a
+    login in the browser, as in hotels), the page says which kind it is and offers *Continue on the
+    local network* (the Ollama of another PC on that network, then the setup goes on as usual) or
+    *Don't install SKAI* (the wizard deletes itself; once connected normally, SKAI Manager installs
+    everything the wizard installs).
   - **First page**: *Choose and install*; *Next time* (no Internet now: the wizard comes back at the
     next login); *Use the OS without AI*, which explains that SKAI Manager (in the launcher, in the
     guide, or Alt + F9) can install everything later, then closes the wizard (Cancel or Esc go back).
@@ -28,6 +40,10 @@ already have newer updates: they reach Skorpion OS with its next version.
     apps can write SKAI_ Memory from the next login), `skaifox-memory` (the memory host of SKAI for
     Firefox, from the latest skaifox release) when Firefox is there, and the model in
     `~/.config/skorpion-suite/settings.json`.
+  - **Log**: the gear in the header (or Ctrl + L) opens a panel with the live log of everything the
+    wizard does: pages and choices, every command with its output, web requests, each install step.
+    It is also saved in `~/.local/state/skai/wizard.log`, which stays after the wizard is gone.
+    Passwords (sudo and Wi-Fi) are never written: not in the panel, not in the file.
 
   When the setup is over it deletes itself; until then SKAI Manager does nothing.
 - **SKAI Manager** (`skai_manager.py`, **Alt + F9**, every edition):

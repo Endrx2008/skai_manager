@@ -15,6 +15,18 @@ successiva.
 - **Procedura guidata di SKAI** (`wizard.py`, tutte le edizioni): parte al primo avvio e installa, la
   prima volta e una scelta per pagina, quello che installa SKAI Manager, con gli stessi passi e gli stessi
   elenchi di modelli di SKAI Manager:
+  - **Controllo di Internet**: prima della prima pagina (e di nuovo prima di installare) un ping a
+    `1.1.1.1` (Cloudflare; una connessione alla sua porta 443 se il ping è filtrato). Con Internet la
+    procedura va avanti come sotto.
+  - **Niente Internet**: una pagina per collegarsi a una rete, con il cavo e le reti Wi-Fi (segnale,
+    salvata, aperta o protetta, rete nascosta, Wi-Fi spento). Usa NetworkManager (`nmcli`), quindi la
+    rete resta salvata nel sistema e si ricollega da sola ai login successivi e dopo un riavvio; chiede
+    la password di sudo solo se NetworkManager la vuole. *I have no connection* fa come *Next time*.
+    Se si è collegati a una rete che non arriva a Internet (solo locale, oppure che chiede un login nel
+    browser, come negli hotel), la pagina dice di che tipo è e propone *Continue on the local network*
+    (l'Ollama di un altro PC sulla stessa rete, poi la configurazione va avanti come al solito) oppure
+    *Don't install SKAI* (la procedura si cancella; una volta collegati normalmente, SKAI Manager
+    installa tutto quello che installa la procedura).
   - **Prima pagina**: *Choose and install*; *Next time* (niente Internet adesso: la procedura torna al
     login successivo); *Use the OS without AI*, che spiega che SKAI Manager (nel launcher, nella guida o
     con Alt + F9) può installare tutto più avanti, poi chiude la procedura (Cancel o Esc tornano indietro).
@@ -32,6 +44,11 @@ successiva.
     l'utente entra nel gruppo `skai` (le app possono scrivere in SKAI_ Memory dal login successivo),
     `skaifox-memory` (l'host della memoria di SKAI per Firefox, dall'ultima release di skaifox) se c'è
     Firefox, e il modello in `~/.config/skorpion-suite/settings.json`.
+  - **Log**: l'ingranaggio in alto (o Ctrl + L) apre un pannello con il log in tempo reale di tutto
+    quello che fa la procedura: pagine e scelte, ogni comando con il suo output, le richieste web, ogni
+    passo dell'installazione. È salvato anche in `~/.local/state/skai/wizard.log`, che resta dopo che la
+    procedura si è cancellata. Le password (sudo e Wi-Fi) non vengono mai scritte: né nel pannello né
+    nel file.
 
   Finita la configurazione si cancella da sola; fino ad allora SKAI Manager non fa nulla.
 - **SKAI Manager** (`skai_manager.py`, **Alt + F9**, tutte le edizioni):
