@@ -14,17 +14,128 @@ import sys
 import os
 import re
 import getpass
+import logging
+import pathlib
+import shlex
 import shutil
+import socket
 import subprocess
+import threading
 import time
+import traceback
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QProgressBar, QFrame, QLineEdit, QDialogButtonBox,
-    QScrollArea, QSizePolicy
+    QScrollArea, QSizePolicy, QPlainTextEdit, QCheckBox
 )
-from PySide6.QtCore import Qt, Signal, Slot, QObject, QThread, QEventLoop, QTimer
+from PySide6.QtCore import Qt, Signal, Slot, QObject, QThread, QEventLoop, QTimer, qInstallMessageHandler
 from PySide6.QtGui import QColor, QPalette, QGuiApplication, QKeySequence, QShortcut
+
+
+# ─────────────────────────── LOG ────────────────────────────
+# Everything the wizard does (screens, choices, every command it runs with its output, web
+# requests, the install steps) goes to the LOG panel (the gear in the header) and to LOG_FILE,
+# which stays after the wizard has deleted itself. PASSWORDS NEVER GO THERE: every password the
+# user types (sudo, Wi-Fi) is registered with LOG.secret() the moment it is read from its field,
+# before anything uses it, and every log line is cleaned of all of them before it is kept, shown
+# or written. sudo gets its password on stdin, which is never logged.
+LOG_FILE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") \
+    / "skai" / "wizard.log"
+_MASK = "••••••"
+
+
+class _LogBus(QObject):
+    line = Signal(str)       # emitted from any thread; the panel gets it in the UI thread
+
+
+class WizardLog:
+    MAX_LINES = 5000
+
+    def __init__(self):
+        self.lines = []
+        self.bus = None
+        self._secrets = set()
+        self._lock = threading.Lock()
+        self._file = None
+        self._pending = []           # lines written before the file was opened
+
+    def secret(self, text):
+        """Registers a password: from now on it never appears in the log."""
+        if text:
+            with self._lock:
+                self._secrets.add(text)
+                self._secrets.add(shlex.quote(text))
+
+    def redact(self, text):
+        with self._lock:
+            secrets = sorted(self._secrets, key=len, reverse=True)
+        for s in secrets:
+            text = text.replace(s, _MASK)
+        return text
+
+    def open_file(self):
+        try:
+            LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.chmod(LOG_FILE, 0o600)
+            self._file = os.fdopen(fd, "a", encoding="utf-8", buffering=1)
+            self._file.write(f"\n===== SKAI setup wizard · {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+            with self._lock:
+                pending, self._pending = self._pending, []
+            for line in pending:
+                self._file.write(self.redact(line) + "\n")
+        except OSError as e:
+            self.write(f"Log file {LOG_FILE} not writable: {e}", "WARN")
+
+    def write(self, text, level="INFO"):
+        text = self.redact(str(text))
+        stamp = time.strftime("%H:%M:%S")
+        lines = [f"{stamp}  {level:<5} {part}" for part in (text.splitlines() or [""])]
+        with self._lock:
+            self.lines.extend(lines)
+            del self.lines[:-self.MAX_LINES]
+            if self._file is None:
+                self._pending.extend(lines)
+                del self._pending[:-self.MAX_LINES]
+            else:
+                try:
+                    self._file.write("\n".join(lines) + "\n")
+                except (OSError, ValueError):
+                    pass
+        if self.bus is not None:
+            self.bus.line.emit("\n".join(lines))
+
+
+LOG = WizardLog()
+
+
+def log(text, level="INFO"):
+    LOG.write(text, level)
+
+
+class _LogHandler(logging.Handler):
+    """Python logging (requests/urllib3: every web request the wizard makes) -> LOG."""
+
+    def emit(self, record):
+        try:
+            LOG.write(f"{record.name}: {record.getMessage()}", "NET" if record.name.startswith("urllib3")
+                      else record.levelname[:5])
+        except Exception:
+            pass
+
+
+def _cmdline(argv):
+    """The command as text for the log, with the value after 'password' (nmcli) masked too."""
+    parts = [str(a) for a in argv]
+    for i, a in enumerate(parts[:-1]):
+        if a in ("password", "wifi-sec.psk", "802-11-wireless-security.psk"):
+            parts[i + 1] = _MASK
+    return " ".join(shlex.quote(p) if p != _MASK else p for p in parts)
+
+
+def _clip(text, limit=4000):
+    return text if len(text) <= limit else text[:limit] + f"\n… ({len(text) - limit} more characters)"
 
 
 # ─────────────────────────── COLORS ────────────────────────────
@@ -33,6 +144,50 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from skcommon import PALETTES as _SK_PALETTES, load_theme, save_theme, watch_theme  # noqa: E402  pylint: disable=wrong-import-position
 # The models, texts and install jobs are SKAI Manager's: the wizard installs exactly what it installs.
 import skai_manager as skm  # noqa: E402  pylint: disable=wrong-import-position
+
+
+def _install_log_hooks():
+    """Every command SKAI Manager's jobs run (they all go through skm.run / skm.run_stream; sudo
+    included, whose password goes on stdin and is never logged) and every web request goes to LOG."""
+    orig_run, orig_stream = skm.run, skm.run_stream
+
+    def run(argv, *args, **kwargs):
+        hidden = kwargs.get("input_text", args[1] if len(args) >= 2 else None) is not None
+        log(f"$ {_cmdline(argv)}" + ("   (stdin hidden)" if hidden else ""), "CMD")
+        start = time.time()
+        rc, out = orig_run(argv, *args, **kwargs)
+        log(f"  → exit {rc}  ({time.time() - start:.1f}s)" + (f"\n{_clip(out)}" if out else ""),
+            "OK" if rc == 0 else "ERR")
+        return rc, out
+
+    def run_stream(job, argv, password=None, timeout=1800):
+        log(f"$ {_cmdline(argv)}" + ("   (stdin hidden)" if password is not None else ""), "CMD")
+        rc, out = orig_stream(job, argv, password, timeout)
+        log(f"  → exit {rc}" + (f"\n{_clip(out)}" if rc != 0 and out else ""), "OK" if rc == 0 else "ERR")
+        return rc, out
+
+    skm.run, skm.run_stream = run, run_stream
+
+    handler = _LogHandler()
+    for name in ("urllib3", "requests"):
+        lg = logging.getLogger(name)
+        lg.setLevel(logging.DEBUG)
+        lg.addHandler(handler)
+        lg.propagate = False
+
+    def excepthook(kind, value, tb):
+        log("Uncaught error:\n" + "".join(traceback.format_exception(kind, value, tb)), "ERR")
+        sys.__excepthook__(kind, value, tb)
+
+    def thread_excepthook(args):
+        log(f"Uncaught error in a thread:\n"
+            + "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)), "ERR")
+
+    sys.excepthook = excepthook
+    threading.excepthook = thread_excepthook
+
+
+_install_log_hooks()
 
 # skcommon key -> the name this file uses
 _NAMES = {"BG": "bg", "BG2": "bg2", "ACCENT": "accent", "ACCENT2": "accent2", "TEXT": "text", "TEXT_DIM": "dim",
@@ -264,6 +419,64 @@ QPushButton#theme:hover {{
     border-color: {ACCENT};
     color: {TEXT};
 }}
+QPushButton#gear {{
+    background-color: transparent;
+    color: {TEXT_DIM};
+    border: 1px solid {BORDER};
+    border-radius: 4px;
+    padding: 2px 10px;
+    font-size: 18px;
+}}
+QPushButton#gear:hover {{
+    border-color: {ACCENT};
+    color: {TEXT};
+}}
+QPushButton#gear:checked {{
+    border-color: {ACCENT};
+    color: {ACCENT};
+}}
+QToolTip {{
+    background-color: {BG2};
+    color: {TEXT};
+    border: 1px solid {ACCENT};
+    padding: 4px 8px;
+    font-size: 11px;
+}}
+QFrame#log_panel {{
+    background-color: {BG2};
+    border: 1px solid {BORDER};
+    border-radius: 6px;
+}}
+QFrame#log_panel QLabel {{
+    background: transparent;
+}}
+QPlainTextEdit#log_view {{
+    background-color: {BG};
+    color: {TEXT};
+    border: 1px solid {BORDER};
+    border-radius: 4px;
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+    font-size: 11px;
+    selection-background-color: {ACCENT};
+    selection-color: {ON_ACCENT};
+}}
+QCheckBox {{
+    color: {TEXT_DIM};
+    font-size: 12px;
+    background: transparent;
+    spacing: 8px;
+}}
+QCheckBox::indicator {{
+    width: 14px;
+    height: 14px;
+    border: 1px solid {BORDER};
+    border-radius: 3px;
+    background-color: {BG2};
+}}
+QCheckBox::indicator:checked {{
+    background-color: {ACCENT};
+    border-color: {ACCENT};
+}}
 QLabel#hint {{
     color: {TEXT_DIM};
     font-size: 12px;
@@ -347,6 +560,221 @@ def _approx_bytes(text):
 
 
 OLLAMA_BYTES = 2 * 1024 ** 3      # what Ollama's install script puts on disk, about
+
+
+# ─────────────────────────── NETWORK ────────────────────────────
+PING_HOST = "1.1.1.1"             # Cloudflare
+
+# nmcli in English whatever the system language: its states and errors are parsed below
+NMCLI = ["env", "LC_ALL=C", "nmcli"]
+_NEEDS_ROOT = re.compile(r"insufficient privileges|not authori[sz]ed|permission denied|"
+                         r"not allowed", re.I)
+_BAD_SECRET = re.compile(r"secrets were required|no secrets|802-1x supplicant|psk|"
+                         r"property is invalid|password", re.I)
+
+
+def internet_ok() -> bool:
+    """Ping to 1.1.1.1. When ping is missing or ICMP is filtered, a TCP connection to the same
+    address (port 443) gets a second chance: then the Internet is there all the same."""
+    if shutil.which("ping"):
+        rc, _out = skm.run(["ping", "-c", "2", "-W", "3", "-q", PING_HOST], timeout=12)
+        if rc == 0:
+            log(f"Internet: {PING_HOST} answers the ping ✓", "OK")
+            return True
+    else:
+        log("ping is not installed: trying a TCP connection instead", "WARN")
+    try:
+        with socket.create_connection((PING_HOST, 443), timeout=4):
+            log(f"Internet: no ping answer, but {PING_HOST}:443 accepts connections ✓", "OK")
+            return True
+    except OSError as e:
+        log(f"Internet: {PING_HOST} unreachable ({e})", "ERR")
+        return False
+
+
+def wait_online(seconds=15) -> bool:
+    """After a new connection DHCP and DNS take a moment: checks a few times."""
+    end = time.time() + seconds
+    while True:
+        if internet_ok():
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(2)
+
+
+def _nm_fields(line):
+    """Splits a line of `nmcli -t -e yes` (':' between the fields, '\\:' inside a field)."""
+    out, cur, esc = [], [], False
+    for ch in line:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ":":
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
+def _nm(*args, sudo=None, timeout=30):
+    argv = NMCLI + list(args)
+    if sudo is None:
+        return skm.run(argv, timeout=timeout)
+    return skm.run_sudo(sudo, *argv, timeout=timeout)
+
+
+def _nm_profiles():
+    """{profile name: type} of the connections saved in NetworkManager."""
+    rc, out = _nm("-t", "-e", "yes", "-f", "NAME,TYPE", "connection", "show")
+    profiles = {}
+    if rc == 0:
+        for line in out.splitlines():
+            name, typ = (_nm_fields(line) + ["", ""])[:2]
+            if name:
+                profiles[name] = typ
+    return profiles
+
+
+def nm_scan(_job=None, rescan=False):
+    """What the network page shows: NetworkManager running, the cables, the Wi-Fi networks."""
+    st = {"nm": False, "wifi_dev": False, "wifi_on": False, "wifi_connected": False, "eth": [], "wifi": []}
+    if not shutil.which("nmcli"):
+        log("nmcli not found: NetworkManager is not installed", "ERR")
+        return st
+    rc, out = _nm("-t", "-f", "RUNNING", "general", timeout=10)
+    if rc != 0 or "running" not in out:
+        log("NetworkManager is not running", "ERR")
+        return st
+    st["nm"] = True
+    rc, out = _nm("-t", "-e", "yes", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device")
+    for line in out.splitlines() if rc == 0 else []:
+        dev, typ, state, con = (_nm_fields(line) + [""] * 4)[:4]
+        if typ == "ethernet":
+            st["eth"].append({"dev": dev, "state": state, "con": con})
+        elif typ == "wifi":
+            st["wifi_dev"] = True
+            st["wifi_connected"] = st["wifi_connected"] or state.startswith("connected")
+    if not st["wifi_dev"]:
+        return st
+    st["wifi_on"] = _nm("radio", "wifi")[1].strip() == "enabled"
+    if not st["wifi_on"]:
+        return st
+    # the SSIDs that have a saved profile: they connect without a password
+    saved = set()
+    for name, typ in _nm_profiles().items():
+        if typ in ("802-11-wireless", "wifi"):
+            rc, ssid = _nm("-g", "802-11-wireless.ssid", "connection", "show", "id", name)
+            saved.add(ssid.strip() if rc == 0 and ssid.strip() else name)
+    if rescan:
+        _nm("device", "wifi", "rescan", timeout=20)      # may be refused: the list is still there
+        time.sleep(3)
+    rc, out = _nm("-t", "-e", "yes", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list",
+                  "--rescan", "auto", timeout=30)
+    nets = {}
+    for line in out.splitlines() if rc == 0 else []:
+        in_use, ssid, signal, security = (_nm_fields(line) + [""] * 4)[:4]
+        if not ssid:
+            continue                                     # hidden: "Hidden network…" card
+        sig = int(signal) if signal.isdigit() else 0
+        sec = security.strip() if security.strip() not in ("", "--") else ""
+        old = nets.get(ssid)
+        if old is None or sig > old["signal"] or in_use.strip() == "*":
+            nets[ssid] = {"ssid": ssid, "signal": max(sig, old["signal"] if old else 0),
+                          "security": sec, "open": not sec, "saved": ssid in saved,
+                          "in_use": in_use.strip() == "*" or (old or {}).get("in_use", False)}
+    st["wifi"] = sorted(nets.values(), key=lambda n: (not n["in_use"], not n["saved"], -n["signal"]))
+    log(f"Networks: {len(st['eth'])} cable(s), {len(st['wifi'])} Wi-Fi network(s)")
+    return st
+
+
+PORTAL_PROBE = "http://connectivitycheck.gstatic.com/generate_204"   # answers 204 when nothing is in between
+
+
+def network_kind(st):
+    """Why there is no Internet: 'none' (not connected to any network), 'portal' (the network wants
+    a login in the browser: hotel, bar, university…) or 'lan' (a local network with no way out to
+    the Internet). Called only after the ping to 1.1.1.1 failed."""
+    connected = st["wifi_connected"] or any(e["state"].startswith("connected") for e in st["eth"])
+    if not st["nm"] or not connected:
+        log("Network kind: not connected to any network")
+        return "none"
+    rc, out = _nm("networking", "connectivity", "check", timeout=20)
+    if rc == 0 and out.strip() == "portal":
+        log("Network kind: login page in the browser (NetworkManager: portal)", "WARN")
+        return "portal"
+    try:
+        r = skm.requests.get(PORTAL_PROBE, timeout=5, allow_redirects=False)
+        if r.status_code != 204:
+            log(f"Network kind: login page in the browser ({PORTAL_PROBE} → HTTP {r.status_code})", "WARN")
+            return "portal"
+    except skm.requests.RequestException as e:
+        log(f"Network kind: local network without Internet ({e.__class__.__name__})", "WARN")
+        return "lan"
+    log("Network kind: the web answers, but 1.1.1.1 does not: treated as a local network", "WARN")
+    return "lan"
+
+
+def nm_scan_kind(job=None, rescan=False):
+    st = nm_scan(job, rescan)
+    st["kind"] = network_kind(st)
+    return st
+
+
+def _nm_result(rc, out, sudo, online_check=True):
+    res = {"ok": rc == 0, "root": False, "bad_secret": False, "online": False, "msg": out.strip()}
+    if rc != 0:
+        res["root"] = sudo is None and bool(_NEEDS_ROOT.search(out))
+        res["bad_secret"] = bool(_BAD_SECRET.search(out))
+    elif online_check:
+        res["online"] = wait_online()
+    return res
+
+
+def nm_wifi_connect(_job, ssid, password, hidden, sudo):
+    """Connects to a Wi-Fi network with NetworkManager. `nmcli device wifi connect` saves it as a
+    system connection (autoconnect on, the password stored by NetworkManager), so it comes back by
+    itself at the next logins and after a reboot. A profile this attempt created and that did not
+    work is removed again, so no broken copy is left behind."""
+    log(f"Connecting to the Wi-Fi network “{ssid}”" + (" (hidden)" if hidden else "")
+        + (" as root" if sudo is not None else ""))
+    before = set(_nm_profiles())
+    args = ["--wait", "45", "device", "wifi", "connect", ssid]
+    if password:
+        args += ["password", password]
+    if hidden:
+        args += ["hidden", "yes"]
+    rc, out = _nm(*args, sudo=sudo, timeout=60)
+    if rc != 0:
+        for name in set(_nm_profiles()) - before:
+            log(f"Removing the profile “{name}” left by the failed attempt")
+            _nm("connection", "delete", "id", name, sudo=sudo)
+    else:
+        for name in set(_nm_profiles()) - before:
+            _nm("-f", "connection.id,connection.autoconnect", "connection", "show", "id", name)
+    return _nm_result(rc, out, sudo)
+
+
+def nm_device_connect(_job, dev, sudo):
+    log(f"Connecting the cable network {dev}")
+    rc, out = _nm("--wait", "45", "device", "connect", dev, sudo=sudo, timeout=60)
+    return _nm_result(rc, out, sudo)
+
+
+def nm_wifi_on(_job, sudo):
+    log("Turning Wi-Fi on")
+    rc, out = _nm("radio", "wifi", "on", sudo=sudo)
+    if rc == 0:
+        time.sleep(4)          # the adapter needs a moment before it sees the networks
+    return _nm_result(rc, out, sudo, online_check=False)
+
+
+def _signal_bars(sig):
+    return "▂▄▆█" if sig >= 75 else "▂▄▆ " if sig >= 50 else "▂▄  " if sig >= 25 else "▂   "
 
 
 # ─────────────────── PROGRESS BAR WITH LABEL ────────────────────
@@ -517,7 +945,9 @@ class PasswordOverlay(_OverlayBase):
         self.pwd_input.setFocus()
 
     def password(self) -> str:
-        return self.pwd_input.text()
+        pwd = self.pwd_input.text()
+        LOG.secret(pwd)        # before anything uses it: it never reaches the log
+        return pwd
 
     def show_error(self):
         self.lbl_error.show()
@@ -525,16 +955,95 @@ class PasswordOverlay(_OverlayBase):
         self.pwd_input.setFocus()
 
 
+# ─────────────────────── WI-FI OVERLAY ───────────────────────────
+class WifiOverlay(_OverlayBase):
+    """Asks the password of a Wi-Fi network; for a hidden network also its name (SSID)."""
+
+    def __init__(self, parent, ssid=None, security="", error=""):
+        super().__init__(parent, panel_width=460)
+        self.hidden = ssid is None
+        title = QLabel("Hidden Wi-Fi network" if self.hidden else f"Wi-Fi  ·  {ssid}")
+        title.setStyleSheet(f"font-size: 15px; font-weight: bold; color: {ACCENT};")
+        title.setWordWrap(True)
+        self.panel_layout.addWidget(title)
+        desc = QLabel(
+            "Write the exact name of the network and its password (leave it empty for an open "
+            "network)." if self.hidden else
+            f"This network is protected{f' ({security})' if security else ''}: write its password.")
+        desc.setStyleSheet(f"font-size: 12px; color: {TEXT_DIM};")
+        desc.setWordWrap(True)
+        self.panel_layout.addWidget(desc)
+
+        self.ssid_input = QLineEdit(ssid or "")
+        self.ssid_input.setPlaceholderText("Network name (SSID)…")
+        self.ssid_input.setVisible(self.hidden)
+        self.panel_layout.addWidget(self.ssid_input)
+
+        self.pwd_input = QLineEdit()
+        self.pwd_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pwd_input.setPlaceholderText("Wi-Fi password…")
+        self.pwd_input.returnPressed.connect(self._try_accept)
+        self.panel_layout.addWidget(self.pwd_input)
+        show = QCheckBox("Show the password")
+        show.toggled.connect(lambda on: self.pwd_input.setEchoMode(
+            QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password))
+        self.panel_layout.addWidget(show)
+
+        self.lbl_error = QLabel(error)
+        self.lbl_error.setStyleSheet(f"color: {RED}; font-size: 11px;")
+        self.lbl_error.setWordWrap(True)
+        self.lbl_error.setVisible(bool(error))
+        self.panel_layout.addWidget(self.lbl_error)
+
+        note = QLabel("The network is saved in the system: it connects by itself next time.")
+        note.setStyleSheet(f"font-size: 11px; color: {TEXT_DIM};")
+        note.setWordWrap(True)
+        self.panel_layout.addWidget(note)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Connect")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setObjectName("primary")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancel")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setObjectName("secondary")
+        buttons.accepted.connect(self._try_accept)
+        buttons.rejected.connect(self.rejected.emit)
+        self.panel_layout.addWidget(buttons)
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.rejected.emit)
+        (self.ssid_input if self.hidden else self.pwd_input).setFocus()
+
+    def _try_accept(self):
+        pwd = self.pwd_input.text()
+        if self.hidden and not self.ssid_input.text().strip():
+            self._error("Write the name of the network.")
+        elif not pwd and not self.hidden:
+            self._error("Write the password.")
+        elif pwd and not 8 <= len(pwd) <= 64:
+            self._error("A Wi-Fi password (WPA) has 8 to 63 characters.")
+        else:
+            self.accepted.emit()
+
+    def _error(self, text):
+        self.lbl_error.setText(text)
+        self.lbl_error.show()
+
+    def values(self):
+        """(ssid, password or None)."""
+        pwd = self.pwd_input.text()
+        LOG.secret(pwd)        # before anything uses it: it never reaches the log
+        return self.ssid_input.text().strip(), pwd or None
+
+
 # ─────────────────────── NO-AI OVERLAY ───────────────────────────
 class NoAiOverlay(_OverlayBase):
     """Explains what 'Use the OS without AI' means before the wizard closes for good."""
 
-    def __init__(self, parent):
+    def __init__(self, parent, title=None, text=None, ok_text="  OK, close the wizard  "):
         super().__init__(parent, panel_width=560)
-        title = QLabel("Skorpion OS without AI")
-        title.setStyleSheet(f"font-size: 15px; font-weight: bold; color: {ACCENT};")
-        self.panel_layout.addWidget(title)
-        text = QLabel(
+        heading = QLabel(title or "Skorpion OS without AI")
+        heading.setStyleSheet(f"font-size: 15px; font-weight: bold; color: {ACCENT};")
+        self.panel_layout.addWidget(heading)
+        text = QLabel(text or
             "Skorpion OS works without AI too: the SKAI features of the apps simply stay off.\n\n"
             "You can install everything later with SKAI Manager, the same things this wizard "
             "installs (Ollama, the models, the SKAI apps setup). SKAI Manager is an application: "
@@ -552,7 +1061,7 @@ class NoAiOverlay(_OverlayBase):
         cancel.setToolTip("Close this message and go back to the wizard (Esc)")
         cancel.clicked.connect(self.rejected.emit)
         row.addWidget(cancel)
-        ok = QPushButton("  OK, close the wizard  ")
+        ok = QPushButton(ok_text)
         ok.setObjectName("primary")
         ok.setCursor(Qt.CursorShape.PointingHandCursor)
         ok.clicked.connect(self.accepted.emit)
@@ -583,6 +1092,7 @@ class _Call(QThread):
         try:
             self.done.emit(self.fn(self, *self.args))
         except Exception as e:
+            log(f"{getattr(self.fn, '__name__', 'job')} failed:\n{traceback.format_exc()}", "ERR")
             self.failed.emit(str(e) or e.__class__.__name__)
 
 
@@ -613,9 +1123,17 @@ class _StepJob:
 
     def __init__(self, worker, step):
         self.worker, self.step = worker, step
+        self._last_shape, self._last_pct = None, None
 
     def report(self, pct, text):
         self.worker.progress.emit(self.step, pct, text or "")
+        # to the log too, without the hundreds of lines of a download: a line when the text says
+        # something new (not only new numbers), or when the percentage moved by 10
+        shape = re.sub(r"[\d.,]+", "#", text or "")
+        if shape != self._last_shape or (pct is not None and (self._last_pct is None
+                                                               or abs(pct - self._last_pct) >= 10)):
+            self._last_shape, self._last_pct = shape, pct
+            log(f"[step {self.step + 1}] " + (f"{int(pct)}%  " if pct is not None else "") + (text or ""))
 
 
 class SetupWorker(QObject):
@@ -641,16 +1159,20 @@ class SetupWorker(QObject):
     def run(self):
         for i, (kind, arg) in enumerate(self.plan):
             job = _StepJob(self, i)
+            log(f"[step {i + 1}/{len(self.plan)}] start: {kind}" + (f" {arg}" if arg else ""), "STEP")
             try:
                 text = getattr(self, f"_do_{kind}")(job, arg)
+                log(f"[step {i + 1}] done: {text}", "OK")
                 self.step_done.emit(i, True, text)
             except Exception as e:
                 msg = str(e) or e.__class__.__name__
+                log(f"[step {i + 1}] failed: {msg}\n{traceback.format_exc()}", "ERR")
                 self.step_done.emit(i, False, msg.splitlines()[0][:120])
                 if kind in self.FATAL:
                     self.finished.emit(False, msg)
                     return
                 self.notes.append(f"{arg or kind}: {msg.splitlines()[0]} (SKAI Manager can retry it).")
+        log("Setup finished" + (" with notes:\n" + "\n".join(self.notes) if self.notes else ""), "OK")
         self.finished.emit(True, "")
 
     # ── the steps ──
@@ -749,8 +1271,19 @@ class SkaiSetupWindow(QMainWindow):
         self._chat_model = ""          # the model the SKAI apps will use
         self._notes = []               # what did not work, from the install
         self._calls = set()            # running _Call threads (kept alive until they finish)
+        self._log_open = False         # the LOG panel (gear in the header) is shown
+        self._log_view = None
+        self._sudo_password = None     # asked (and checked) once, used again by the install
+        self._net = None               # what nm_scan() found, None = scanning
+        self._net_busy = False         # connecting / scanning: the network cards wait
+        self._net_msg = ("", "hint")   # (text, label style) under the title of the network page
+        self._after_net = self._show_welcome   # where the wizard goes once Internet works
+        self._net_back = None          # the page "← Back" of the network page goes to, None = none
+        self._lan_only = False         # no Internet: only the Ollama of a PC on the local network
         self._build_ui()
-        self._show_welcome()
+        LOG.bus.line.connect(self._append_log)
+        log(f"Wizard started (user {getpass.getuser()}, Python {sys.version.split()[0]})")
+        self._check_internet(self._show_welcome)
         # the theme switched in another SKAI app (launcher, guide …) changes here at once
         self._theme_watch = watch_theme(self, self._follow_theme)
 
@@ -768,6 +1301,15 @@ class SkaiSetupWindow(QMainWindow):
         title.setObjectName("title")
         header.addWidget(title)
         header.addStretch()
+        self.btn_log = QPushButton("⚙")
+        self.btn_log.setObjectName("gear")
+        self.btn_log.setCheckable(True)
+        self.btn_log.setChecked(self._log_open)
+        self.btn_log.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_log.setToolTip("Log  (Ctrl+L)")
+        self.btn_log.clicked.connect(self._toggle_log)
+        header.addWidget(self.btn_log)
+        header.addSpacing(8)
         self.btn_theme = QPushButton("☀  LIGHT" if THEME == "dark" else "☾  DARK")
         self.btn_theme.setObjectName("theme")
         self.btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -794,14 +1336,73 @@ class SkaiSetupWindow(QMainWindow):
         root.addWidget(sep)
         root.addSpacing(28)
 
-        # every screen ends with a stretch (or a scroll area that takes the room)
+        # every screen ends with a stretch (or a scroll area that takes the room); the LOG panel,
+        # when open, is on its right
+        body = QHBoxLayout()
+        body.setSpacing(24)
         self.content = QVBoxLayout()
-        root.addLayout(self.content, 1)
+        body.addLayout(self.content, 2)
+        self._log_panel = self._make_log_panel()
+        self._log_panel.setMinimumWidth(300)
+        self._log_panel.setVisible(self._log_open)
+        body.addWidget(self._log_panel, 1)
+        root.addLayout(body, 1)
 
         self.lbl_status = QLabel("")
         self.lbl_status.setObjectName("status")
         self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         root.addWidget(self.lbl_status)
+
+    # ── LOG panel ──────────────────────────────────────────────
+    def _make_log_panel(self):
+        panel = QFrame()
+        panel.setObjectName("log_panel")
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(14, 12, 14, 14)
+        lay.setSpacing(8)
+        top = QHBoxLayout()
+        top.addWidget(_label("⚙  LOG", "section", wrap=False))
+        top.addStretch()
+        top.addWidget(_button("Copy", "variant", self._copy_log))
+        top.addWidget(_button("✕", "variant", self._toggle_log))
+        lay.addLayout(top)
+        path = str(LOG_FILE).replace(str(pathlib.Path.home()), "~", 1)
+        lay.addWidget(_label(f"Live, also saved in {path}. Passwords are never written.", "hint"))
+        self._log_view = QPlainTextEdit()
+        self._log_view.setObjectName("log_view")
+        self._log_view.setReadOnly(True)
+        self._log_view.setMaximumBlockCount(WizardLog.MAX_LINES)
+        self._log_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self._log_view.setPlainText("\n".join(LOG.lines))
+        lay.addWidget(self._log_view, 1)
+        QTimer.singleShot(0, self._log_to_end)
+        return panel
+
+    def _log_to_end(self):
+        if self._log_view is not None:
+            bar = self._log_view.verticalScrollBar()
+            bar.setValue(bar.maximum())
+
+    @Slot(str)
+    def _append_log(self, text):
+        if self._log_view is None:
+            return
+        bar = self._log_view.verticalScrollBar()
+        at_end = bar.value() >= bar.maximum() - 4     # the user scrolled up: leave the view there
+        self._log_view.appendPlainText(text)
+        if at_end:
+            bar.setValue(bar.maximum())
+
+    def _toggle_log(self):
+        self._log_open = not self._log_open
+        self._log_panel.setVisible(self._log_open)
+        self.btn_log.setChecked(self._log_open)
+        if self._log_open:
+            QTimer.singleShot(0, self._log_to_end)
+
+    def _copy_log(self):
+        QGuiApplication.clipboard().setText("\n".join(LOG.lines))
+        log("Log copied to the clipboard")
 
     # ── Helper: shows an overlay panel and blocks until it's closed,
     # mimicking QDialog.exec() but without opening a top-level window ──
@@ -946,9 +1547,357 @@ class SkaiSetupWindow(QMainWindow):
         w.style().unpolish(w)
         w.style().polish(w)
 
+    # ── sudo password (asked once, kept in memory only) ──────────
+    def _ask_sudo(self, reason):
+        """The user's password, checked with sudo; None when the user cancels. Asked once: the
+        network page and the install use the same one."""
+        if self._sudo_password is not None:
+            if skm.sudo_password_ok(self._sudo_password):
+                return self._sudo_password
+            self._sudo_password = None
+        show_err = False
+        while True:
+            overlay = PasswordOverlay(self.centralWidget(), reason)
+            if show_err:
+                overlay.show_error()
+            if not self._run_overlay(overlay):
+                log("Password request cancelled")
+                return None
+            pwd = overlay.password()          # registered as a secret: never in the log
+            if pwd and skm.sudo_password_ok(pwd):
+                log("Password accepted by sudo", "OK")
+                self._sudo_password = pwd
+                return pwd
+            log("Wrong password", "WARN")
+            show_err = True
+
+    # ── Screen 0 — Internet check ─────────────────────────────
+    def _check_internet(self, then, back=None):
+        """Ping to 1.1.1.1; with Internet the wizard goes on with then(), without it shows the page
+        to connect to a network (back = the page its "← Back" button goes to)."""
+        self._after_net, self._net_back = then, back
+        log(f"Checking the Internet connection (ping {PING_HOST})…")
+        self._show_checking()
+        self._start_call(lambda _job: internet_ok(), done=self._internet_checked,
+                         failed=lambda _msg: self._internet_checked(False))
+
+    def _show_checking(self):
+        self._screen = self._show_checking
+        self._clear_content()
+        self.content.addWidget(_label("CHECKING THE INTERNET CONNECTION", "section"))
+        self.content.addSpacing(6)
+        self.content.addWidget(_label(f"Ping to {PING_HOST} (Cloudflare)…", "hint"))
+        self.content.addSpacing(20)
+        bar = StepBar("Waiting for an answer…")
+        bar.report(None, None)
+        self.content.addWidget(bar)
+        self.content.addStretch()
+
+    def _internet_checked(self, ok):
+        if self._screen != self._show_checking:
+            return
+        if ok:
+            self._lan_only = False
+            self._after_net()
+            return
+        self._net = None
+        self._net_msg = ("", "hint")
+        self._show_network()
+        self._net_refresh(rescan=True)
+
+    # ── Screen 0b — no Internet: connect to a network ───────────
+    def _show_network(self):
+        self._screen = self._show_network
+        self._clear_content()
+        self.content.addWidget(_label("NO INTERNET CONNECTION", "section"))
+        self.content.addSpacing(6)
+        self.content.addWidget(_label(
+            f"SKAI downloads Ollama and the models from the Internet, but {PING_HOST} (Cloudflare) "
+            "does not answer. Connect to a network here: it is saved in the system, so it connects "
+            "by itself at the next logins and after a reboot. Without a connection, the wizard "
+            "starts again at the next login.", "hint"))
+        self.content.addSpacing(10)
+        text, kind = self._net_msg
+        self._net_lbl = _label(text, kind)
+        self._net_lbl.setVisible(bool(text))
+        self.content.addWidget(self._net_lbl)
+        self.content.addSpacing(8)
+        if self._net is not None and self._net.get("kind") in ("portal", "lan"):
+            self.content.addWidget(self._no_internet_banner(self._net["kind"]))
+            self.content.addSpacing(12)
+
+        cards = QVBoxLayout()
+        cards.setContentsMargins(0, 0, 8, 0)
+        cards.setSpacing(8)
+        st = self._net
+        if st is None:
+            cards.addWidget(_label("Looking for networks…", "hint"))
+        elif not st["nm"]:
+            cards.addWidget(_label(
+                "NetworkManager is not running on this computer, so the wizard can't connect to a "
+                "network. Connect in another way, then press “Check again”.", "error"))
+        else:
+            if st["eth"]:
+                cards.addWidget(_label("CABLE", "section"))
+                for eth in st["eth"]:
+                    cards.addWidget(self._eth_card(eth))
+                cards.addSpacing(10)
+            cards.addWidget(_label("WI-FI", "section"))
+            if not st["wifi_dev"]:
+                cards.addWidget(_label("No Wi-Fi adapter found on this computer.", "hint"))
+            elif not st["wifi_on"]:
+                cards.addWidget(self._card("Wi-Fi is off", "", "OFF", "badge_none",
+                                           "Click to turn Wi-Fi on and look for networks.", "",
+                                           False, self._wifi_turn_on))
+            else:
+                if not st["wifi"]:
+                    cards.addWidget(_label("No network found: press “Refresh”.", "hint"))
+                for net in st["wifi"]:
+                    cards.addWidget(self._wifi_card(net))
+                cards.addWidget(self._card("Hidden network…", "", "OTHER", "badge_none",
+                                           "A network that does not show its name: write it.", "",
+                                           False, lambda: self._wifi_clicked(None)))
+        cards.addStretch()
+        self.content.addWidget(self._scroll(cards), 1)
+        self.content.addSpacing(14)
+
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        self._btn_net_check = _button("  Check again  ", "primary",
+                                      lambda: self._check_internet(self._after_net, self._net_back))
+        row.addWidget(self._btn_net_check)
+        self._btn_net_refresh = _button("Refresh", "secondary", lambda: self._net_refresh(rescan=True))
+        row.addWidget(self._btn_net_refresh)
+        if self._net_back is not None:
+            row.addWidget(_button("← Back", "secondary", self._net_back))
+        row.addStretch()
+        row.addWidget(_button("I have no connection", "secondary", self._no_connection))
+        self.content.addLayout(row)
+        for b in (self._btn_net_check, self._btn_net_refresh):
+            b.setEnabled(not self._net_busy)
+
+    def _no_internet_banner(self, kind):
+        """Connected to a network that does not reach the Internet: says which kind it is, and offers
+        the Ollama of a PC on this network, or not installing SKAI now (SKAI Manager does it later)."""
+        box = QFrame()
+        box.setObjectName("model_card_selected")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(8)
+        if kind == "portal":
+            title = "THIS NETWORK WANTS A LOGIN IN THE BROWSER"
+            text = ("You are connected, but the network (hotel, bar, university, station…) shows a "
+                    "login or terms page before it lets you on the Internet. The wizard can't fill it in.")
+        else:
+            title = "LOCAL NETWORK WITHOUT INTERNET"
+            text = ("You are connected to a network that only reaches the computers inside it: "
+                    "Ollama and the models can't be downloaded from here.")
+        lay.addWidget(_label(title, "section"))
+        lay.addWidget(_label(
+            text + "\n\nYou can still use the Ollama of another PC on this same network (nothing is "
+            "downloaded here). Or don't install SKAI now: the wizard removes itself and, once you are "
+            "connected to the Internet normally, SKAI Manager (launcher, guide or Alt+F9) installs "
+            "everything this wizard installs.", "hint"))
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        row.addWidget(_button("  Continue on the local network  →", "primary", self._continue_lan))
+        row.addWidget(_button("Don't install SKAI", "secondary", self._dont_install))
+        row.addStretch()
+        lay.addSpacing(4)
+        lay.addLayout(row)
+        return box
+
+    def _continue_lan(self):
+        if self._net_busy:
+            return
+        log("Continue on the local network: the Ollama of another PC")
+        self._lan_only = True
+        self._selected_model_idx = REMOTE_IDX
+        self._show_remote()
+
+    def _back_to_network(self):
+        self._show_network()
+        self._net_refresh()
+
+    def _dont_install(self):
+        if self._net_busy:
+            return
+        overlay = NoAiOverlay(
+            self.centralWidget(), title="Don't install SKAI now",
+            text="Skorpion OS works without AI too: the SKAI features of the apps stay off for now.\n\n"
+                 "With OK this wizard removes itself. Then connect to the Internet as usual (for a "
+                 "network with a login page: open the browser and log in) and open SKAI Manager, "
+                 "from the launcher, the guide or with Alt+F9: it installs everything this wizard "
+                 "installs (Ollama, the models, the Ollama of another PC, the SKAI apps setup).\n\n"
+                 "Cancel (or Esc) goes back.",
+            ok_text="  OK, remove the wizard  ")
+        if self._run_overlay(overlay):
+            log("Don't install SKAI: the wizard removes itself, SKAI Manager takes over")
+            self._screen = None
+            self._clear_content()
+            lbl = QLabel("SKAI is not installed now: SKAI Manager can do it later. Closing...")
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setStyleSheet(f"font-size:16px; color:{TEXT_DIM};")
+            self.content.addWidget(lbl)
+            self.content.addStretch()
+            QTimer.singleShot(1500, self._close_only)
+
+    def _wifi_card(self, net):
+        if net["in_use"]:
+            badge, obj, desc = "CONNECTED", "badge_light", "Connected, but the Internet does not answer."
+        elif net["saved"]:
+            badge, obj, desc = "SAVED", "badge_balanced", "Saved in the system: connects without a password."
+        elif net["open"]:
+            badge, obj, desc = "OPEN", "badge_none", "Open network, no password."
+        else:
+            badge, obj, desc = "LOCKED", "badge_remote", "Needs the password."
+        if net["security"]:
+            desc += f"  ·  {net['security']}"
+        return self._card(net["ssid"], f"{_signal_bars(net['signal'])}  {net['signal']}%", badge, obj,
+                          desc, "", False, lambda n=net: self._wifi_clicked(n))
+
+    def _eth_card(self, eth):
+        state = eth["state"]
+        if state.startswith("connected"):
+            badge, obj = "CONNECTED", "badge_light"
+            desc = f"Connected ({eth['con']}), but the Internet does not answer."
+        elif state == "unavailable":
+            badge, obj, desc = "UNPLUGGED", "badge_none", "No cable plugged in."
+        else:
+            badge, obj, desc = "READY", "badge_balanced", "Cable plugged in: click to connect."
+        return self._card(f"Cable  {eth['dev']}", state, badge, obj, desc, "", False,
+                          lambda e=eth: self._eth_clicked(e))
+
+    def _set_net_msg(self, text, kind="hint"):
+        self._net_msg = (text, kind)
+        if self._screen == self._show_network:
+            self._net_lbl.setObjectName(kind)
+            self._repolish(self._net_lbl)
+            self._net_lbl.setText(text)
+            self._net_lbl.setVisible(bool(text))
+
+    def _set_net_busy(self, busy):
+        self._net_busy = busy
+        if self._screen == self._show_network:
+            self._btn_net_check.setEnabled(not busy)
+            self._btn_net_refresh.setEnabled(not busy)
+
+    def _net_refresh(self, rescan=False):
+        if self._net_busy:
+            return
+        self._set_net_busy(True)
+        if rescan:
+            self._set_net_msg("Looking for networks…")
+
+        def done(st):
+            self._net = st
+            self._set_net_busy(False)
+            if self._net_msg[0] == "Looking for networks…":
+                self._net_msg = ("", "hint")
+            if self._screen == self._show_network:
+                self._show_network()
+
+        self._start_call(nm_scan_kind, rescan, done=done,
+                         failed=lambda msg: (self._set_net_busy(False),
+                                             self._set_net_msg(f"Could not read the networks: {msg}", "error")))
+
+    def _no_connection(self):
+        """"I have no connection": the same as "Next time" on the first page — the wizard closes and
+        starts again at the next login."""
+        log("No connection: the wizard closes and starts again at the next login")
+        QApplication.quit()
+
+    def _wifi_clicked(self, net, error=""):
+        if self._net_busy:
+            return
+        if net is not None and net["in_use"]:
+            self._set_net_msg(f"Already connected to {net['ssid']}, but the Internet does not answer: "
+                              "the network may need a login in the browser, or have no Internet. "
+                              "Try another network, or “Check again”.", "error")
+            return
+        if net is not None and (net["open"] or (net["saved"] and not error)):
+            self._nm_action(nm_wifi_connect, net["ssid"], None, False, label=net["ssid"], net=net)
+            return
+        overlay = WifiOverlay(self.centralWidget(), None if net is None else net["ssid"],
+                              "" if net is None else net["security"], error)
+        if not self._run_overlay(overlay):
+            return
+        ssid, pwd = overlay.values()                 # the password is registered as a secret
+        self._nm_action(nm_wifi_connect, ssid, pwd, net is None, label=ssid,
+                        net=net or {"ssid": ssid, "open": not pwd, "saved": False, "in_use": False,
+                                    "security": "", "signal": 0, "hidden": True})
+
+    def _eth_clicked(self, eth):
+        if self._net_busy:
+            return
+        if eth["state"] == "unavailable":
+            self._set_net_msg(f"No cable in {eth['dev']}: plug it in, then press “Refresh”.", "error")
+            return
+        if eth["state"].startswith("connected"):
+            self._set_net_msg(f"{eth['dev']} is connected, but the Internet does not answer. "
+                              "Check the router, or try Wi-Fi.", "error")
+            return
+        self._nm_action(nm_device_connect, eth["dev"], label=f"the cable network {eth['dev']}")
+
+    def _wifi_turn_on(self):
+        if not self._net_busy:
+            self._nm_action(nm_wifi_on, label="Wi-Fi", connect=False)
+
+    def _nm_action(self, fn, *args, label, net=None, connect=True):
+        """Runs a NetworkManager action off the UI thread (as the user; as root if NetworkManager
+        refuses it to the user), then checks the Internet again."""
+        self._set_net_busy(True)
+        self._set_net_msg(f"Connecting to {label}…" if connect else f"Turning {label} on…")
+
+        def done(res, sudo):
+            self._set_net_busy(False)
+            if not res["ok"] and res["root"]:
+                log("NetworkManager wants root permissions: asking the password")
+                pwd = self._ask_sudo("Root permissions are required to save the network in the system.")
+                if pwd is None:
+                    self._set_net_msg("Not connected: the password is needed to save the network.", "error")
+                    return
+                self._set_net_busy(True)
+                self._start_call(fn, *args, pwd, done=lambda r: done(r, pwd), failed=failed)
+                return
+            if not res["ok"]:
+                if net is not None and not net["open"] and res["bad_secret"]:
+                    self._set_net_msg("")
+                    self._wifi_clicked(dict(net, saved=False) if not net.get("hidden") else None,
+                                       error="Wrong password, or the network refused it. Try again.")
+                    return
+                first = (res["msg"].splitlines() or ["unknown error"])[-1]
+                self._set_net_msg(f"Could not connect to {label}: {first}", "error")
+                self._net_refresh()
+                return
+            if not connect:
+                self._set_net_msg("")
+                self._net_refresh(rescan=True)
+                return
+            if res["online"]:
+                log(f"Connected to {label}, Internet OK. Saved in NetworkManager.", "OK")
+                self._set_net_msg(f"✓ Connected to {label}. The network is saved in the system.", "ok")
+                QTimer.singleShot(1200, self._net_done)
+            else:
+                self._set_net_msg(f"Connected to {label}, but the Internet does not answer: the network "
+                                  "may need a login in the browser, or have no Internet.", "error")
+                self._net_refresh()
+
+        def failed(msg):
+            self._set_net_busy(False)
+            self._set_net_msg(f"Could not connect to {label}: {msg}", "error")
+
+        self._start_call(fn, *args, self._sudo_password, done=lambda r: done(r, self._sudo_password),
+                         failed=failed)
+
+    def _net_done(self):
+        if self._screen == self._show_network:
+            self._after_net()
+
     # ── Screen 1 — welcome ─────────────────────────────────
     def _show_welcome(self):
         self._screen = self._show_welcome
+        log("Page: welcome")
         self._clear_content()
 
         msg = QLabel(
@@ -972,7 +1921,7 @@ class SkaiSetupWindow(QMainWindow):
         row.setSpacing(16)
         row.addWidget(_button("  Choose and install  →", "primary", self._show_model_select))
         row.addStretch()
-        row.addWidget(_button("Next time  (no internet right now)", "secondary", QApplication.quit))
+        row.addWidget(_button("Next time  (no internet right now)", "secondary", self._no_connection))
         row.addWidget(_button("Use the OS without AI", "secondary", self._no_ai))
         self.content.addLayout(row)
         self.content.addStretch()
@@ -980,6 +1929,7 @@ class SkaiSetupWindow(QMainWindow):
     # ── Screen 2 — text model ─────────────────────────────
     def _show_model_select(self):
         self._screen = self._show_model_select
+        log("Page: text model")
         self._clear_content()
 
         self.content.addWidget(_label("STEP 1 OF 2  ·  TEXT MODEL", "section"))
@@ -1062,6 +2012,8 @@ class SkaiSetupWindow(QMainWindow):
         self._btn_confirm_model.setEnabled(self._selected_model_idx != CUSTOM_IDX or bool(self._custom))
 
     def _model_chosen(self):
+        log("Text model chosen: " + ("the Ollama of another PC" if self._selected_model_idx == REMOTE_IDX
+                                     else self._text_model()[0]))
         if self._selected_model_idx == REMOTE_IDX:
             self._show_remote()
         else:
@@ -1165,9 +2117,11 @@ class SkaiSetupWindow(QMainWindow):
     # ── Screen 2b — remote PC ─────────────────────────────────
     def _show_remote(self):
         self._screen = self._show_remote
+        log("Page: Ollama of another PC")
         self._clear_content()
 
-        self.content.addWidget(_label("STEP 1 OF 2  ·  THE OLLAMA OF ANOTHER PC", "section"))
+        self.content.addWidget(_label("LOCAL NETWORK  ·  THE OLLAMA OF ANOTHER PC" if self._lan_only
+                                      else "STEP 1 OF 2  ·  THE OLLAMA OF ANOTHER PC", "section"))
         self.content.addSpacing(12)
         self.content.addWidget(_label(
             "Write the address of the computer that runs Ollama (IP or name, port 11434 if you "
@@ -1193,7 +2147,8 @@ class SkaiSetupWindow(QMainWindow):
         self.content.addSpacing(30)
 
         self._btn_connect = _button("  Continue  →", "primary", self._remote_chosen)
-        self._buttons(self._btn_connect, _button("← Back", "secondary", self._show_model_select))
+        self._buttons(self._btn_connect, _button(
+            "← Back", "secondary", self._back_to_network if self._lan_only else self._show_model_select))
         self.content.addStretch()
 
         if self._remote_ok:
@@ -1202,6 +2157,7 @@ class SkaiSetupWindow(QMainWindow):
         self._remote_edit.setFocus()
 
     def _remote_chosen(self):
+        log(f"Remote Ollama chosen: {self._remote_ok[0]}:{self._remote_ok[1]}")
         self._remote = self._remote_ok[:2]
         self._show_confirm()
 
@@ -1261,6 +2217,7 @@ class SkaiSetupWindow(QMainWindow):
     # ── Screen 3 — secondary models ─────────────────────────────
     def _show_secondary(self):
         self._screen = self._show_secondary
+        log("Page: secondary models")
         self._clear_content()
 
         self.content.addWidget(_label("STEP 2 OF 2  ·  SECONDARY MODELS", "section"))
@@ -1320,6 +2277,8 @@ class SkaiSetupWindow(QMainWindow):
     # ── Screen 4 — summary ─────────────────────────────────
     def _show_confirm(self):
         self._screen = self._show_confirm
+        log("Page: summary" + ("" if self._remote else
+                               f" (secondary: {', '.join(t for t, _n, _s in self._secondary_tags()) or 'none'})"))
         self._clear_content()
         self.content.addWidget(_label("READY TO INSTALL", "section"))
         self.content.addSpacing(12)
@@ -1348,7 +2307,8 @@ class SkaiSetupWindow(QMainWindow):
             if free is not None:
                 lines += ["", f"Disk space needed: about {skm.human_size(need)}  ·  free: {skm.human_size(free)}"]
             back = self._show_secondary
-        lines += ["", "An Internet connection is required. The process may take several minutes."]
+        lines += ["", "Only the local network is needed: the other PC must stay reachable." if self._remote
+                  else "An Internet connection is required. The process may take several minutes."]
         lbl = QLabel("\n".join(lines))
         lbl.setWordWrap(True)
         lbl.setStyleSheet(f"font-size:14px; color:{TEXT};")
@@ -1366,28 +2326,20 @@ class SkaiSetupWindow(QMainWindow):
 
     # ── Screen 5 — installation ─────────────────────────────────
     def _start_install(self):
+        if self._remote:
+            self._install_now()          # the other PC is on the local network: no Internet needed
+        else:
+            # the connection may have dropped while the user was choosing
+            self._check_internet(self._install_now, back=self._show_confirm)
+
+    def _install_now(self):
         remote = self._remote
         # ── ask for password before building the screen ─────
-        password = None
-        show_err = False
-        while True:
-            overlay = PasswordOverlay(
-                self.centralWidget(),
-                "Root permissions are required to set up SKAI." if remote
-                else "Root permissions are required to install Ollama.")
-            if show_err:
-                overlay.show_error()
-            if not self._run_overlay(overlay):
-                self._screen()
-                return
-            pwd = overlay.password()
-            if not pwd:
-                show_err = True
-                continue
-            if skm.sudo_password_ok(pwd):
-                password = pwd
-                break
-            show_err = True
+        password = self._ask_sudo("Root permissions are required to set up SKAI." if remote
+                                  else "Root permissions are required to install Ollama.")
+        if password is None:
+            self._show_confirm()
+            return
 
         self._clear_content()
         self._screen = None              # the install screen cannot be redrawn
@@ -1424,6 +2376,7 @@ class SkaiSetupWindow(QMainWindow):
         self._worker.progress.connect(self._step_progress)
         self._worker.step_done.connect(self._step_done)
         self._worker.finished.connect(self._on_finish)
+        log("Installation plan: " + ", ".join(f"{k}{f' {a}' if a else ''}" for k, a in plan), "STEP")
         self._thread.start()
 
     @Slot(int, object, str)
@@ -1451,6 +2404,7 @@ class SkaiSetupWindow(QMainWindow):
             success, "Setup completed successfully!" if success else f"Setup failed.\n\n{msg}"))
 
     def _show_finish(self, success: bool, msg: str):
+        log(("Page: setup completed" if success else f"Page: setup failed: {msg}"), "OK" if success else "ERR")
         self._screen = lambda: self._show_finish(success, msg)
         self._clear_content()
         self.content.addStretch()
@@ -1495,9 +2449,10 @@ class SkaiSetupWindow(QMainWindow):
 
         self.lbl_status.setText("Setup completed." if success else "Setup failed.")
 
-    # ── Use the OS without AI — ONLY case in which .skai is removed here ──
+    # ── Use the OS without AI ──
     def _no_ai(self):
         if self._run_overlay(NoAiOverlay(self.centralWidget())):
+            log("Use the OS without AI: the wizard closes for good")
             self._skip_and_exit()
 
     def _skip_and_exit(self):
@@ -1508,19 +2463,12 @@ class SkaiSetupWindow(QMainWindow):
         lbl.setStyleSheet(f"font-size:16px; color:{TEXT_DIM};")
         self.content.addWidget(lbl)
         self.content.addStretch()
-        QTimer.singleShot(1500, self._cleanup_skai_and_close)
+        QTimer.singleShot(1500, self._close_only)
 
-    def _cleanup_skai_and_close(self):
-        """Removes .skai — only when the user chose 'Use the OS without AI'."""
-        skai_dir = os.path.expanduser("~/.skai")
-        if os.path.isdir(skai_dir):
-            shutil.rmtree(skai_dir, ignore_errors=True)
-        self._delete_self()
-        QApplication.quit()
-
-    # ── Close without touching .skai ────────────────────────────────
+    # ── Close: deletes the wizard script, nothing else ──────────────────
     def _close_only(self):
-        """Closes the wizard without removing .skai, but deleting the script."""
+        """Closes the wizard and deletes the script."""
+        log("Wizard closed")
         self._delete_self()
         QApplication.quit()
 
@@ -1557,6 +2505,9 @@ class SkaiSetupWindow(QMainWindow):
             screen()
 
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_L and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self._toggle_log()         # also during the install: that is when the log matters most
+            return
         if self._busy():
             return
         if event.key() == Qt.Key.Key_T and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -1634,6 +2585,12 @@ def main():
     app.setApplicationName("SKAI Setup")
     QGuiApplication.setDesktopFileName("skorpion-wizard")  # Wayland app_id
     apply_palette(app)
+    LOG.bus = _LogBus()
+    LOG.open_file()
+
+    def qt_messages(_mode, _context, message):
+        log(f"Qt: {message}", "QT")
+    qInstallMessageHandler(qt_messages)
 
     win = SkaiSetupWindow()  # noqa: F841  (kept alive until the app quits)
     sys.exit(app.exec())
