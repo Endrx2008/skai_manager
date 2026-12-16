@@ -63,17 +63,9 @@ STYLESHEET = ""
 
 # ─────────────────────────── MODELS ────────────────────────────
 # Text models: SKAI Manager's Qwen 2.5 family, (ollama_tag, display_name, size, badge, description, hw)
-# SKAI Manager's Qwen 2.5 family without its heaviest model (72B): the wizard never offers it,
-# whatever the PC; SKAI Manager still can.
-def _params(tag):
-    """'qwen2.5:72b' -> 72.0 (billions of parameters)."""
-    m = re.search(r":(\d+(?:\.\d+)?)b$", tag or "")
-    return float(m.group(1)) if m else 0.0
-
-
-_HEAVIEST = max(range(len(skm.MODELS)), key=lambda i: _params(skm.MODELS[i][0]))
-MODELS = [m for i, m in enumerate(skm.MODELS) if i != _HEAVIEST]
-BADGE_IDS = [b for i, b in enumerate(skm.BADGE_IDS) if i != _HEAVIEST]   # one colour per tier
+# SKAI's default models, the same cards as SKAI Manager (bigger ones can be chosen by name)
+MODELS = skm.MODELS
+BADGE_IDS = skm.BADGE_IDS          # one colour per tier: LIGHT, BALANCED, RECOMMENDED, ADVANCED, MAXIMUM
 
 # the card selected at first: RECOMMENDED (14B)
 _DEFAULT_MODEL_IDX = next((i for i, m in enumerate(MODELS) if m[3] == "RECOMMENDED"), 0)
@@ -112,10 +104,9 @@ def _embed_choices():
         size = parts[2] if len(parts) > 2 else ""
         what = parts[3] if len(parts) > 3 else ""
         desc = (what[:1].upper() + what[1:] + ". " if what else "") + _EMBED_FOR.get(tag, "")
-        tier = skm.MODELS[i] if i < len(skm.MODELS) else None
-        badge = tier[3] if tier else ""
-        out.append((tag, name, size, badge, desc.strip(), f"Goes with the {tier[3]} text model"
-                    if tier in MODELS else ""))
+        badge = skm.TIERS[i] if i < len(skm.TIERS) else ""
+        out.append((tag, name, size, badge, desc.strip(), f"Goes with the {badge} text model"
+                    if i < len(MODELS) else "For a powerful PC"))
     return out
 
 
@@ -2217,8 +2208,7 @@ class SkaiSetupWindow(QMainWindow):
             "choose one per kind, or skip it. SKAI Manager can add or remove them later.", "hint"))
         body.addSpacing(12)
 
-        tier = self._text_model()[4]
-        tier = None if tier is None else skm.MODELS.index(MODELS[tier])   # the embedding of that tier
+        tier = self._text_model()[4]          # the embedding of the same tier is preselected
         cards = QVBoxLayout()
         cards.setContentsMargins(0, 0, 8, 0)
         cards.setSpacing(8)

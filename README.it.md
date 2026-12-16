@@ -33,8 +33,8 @@ successiva.
     con Alt + F9) può installare tutto più avanti, poi chiude la procedura (Cancel o Esc tornano indietro).
   - **Modello di testo**: il modello con cui parlano le app. La prima scheda, **Ollama di un altro PC**,
     non installa nulla e collega questo computer all'Ollama di un altro, come PC remoto di SKAI Manager;
-    poi le schede Qwen 2.5 (3B, 7B, 14B *consigliato*, 32B), ognuna con l'hardware che serve; il 72B è
-    solo in SKAI Manager. Sotto le schede, sempre in vista, si può scegliere per nome qualsiasi modello
+    poi le schede Qwen 2.5 (3B, 7B, 14B *consigliato*, 32B), ognuna con l'hardware che serve (quelli più grandi,
+    come qwen2.5:72b, per nome). Sotto le schede, sempre in vista, si può scegliere per nome qualsiasi modello
     della libreria di Ollama (vedi *Nomi dei modelli* più sotto).
   - **Modelli secondari**: modelli in più, facoltativi; per ora i modelli di embedding di SKAI Manager
     (ricerca per significato), con preselezionato quello della stessa fascia del modello di testo,
@@ -57,7 +57,7 @@ successiva.
     inglese). Accendi o spegni SKAI per tutte le app insieme o per una sola, e scegli il modello di ogni
     app: il modello di chat e, per le app che cercano per significato (sk_notes), il modello di embedding
     oppure nessuno. **Automatico** (il valore iniziale) è il modello installato con più parametri, come prima.
-  - **Modelli**: scarica un modello Qwen 2.5 (3B, 7B, 14B *consigliato*, 32B, 72B), un modello di
+  - **Modelli**: scarica uno dei *modelli predefiniti di SKAI* (Qwen 2.5 3B, 7B, 14B *consigliato*, 32B), un modello di
     embedding o qualsiasi modello della libreria di Ollama per nome (vedi *Nomi dei modelli* più sotto),
     e rimuove i modelli. Per ogni
     modello installato dice se è di chat o di embedding e quali app lo usano.

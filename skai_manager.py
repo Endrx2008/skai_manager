@@ -273,11 +273,10 @@ MODELS = [
      "Close to large cloud models: multi-step reasoning, math, complex code and long "
      "documents. Needs dedicated hardware, not suited to laptops or entry-level PCs.",
      "RAM: 32 GB+  |  GPU: 16-24 GB VRAM  |  CPU: 8+ cores"),
-    ("qwen2.5:72b", "Qwen 2.5  ·  72B", "~46 GB", "MAXIMUM QUALITY",
-     "The most powerful Qwen 2.5 model that runs locally, comparable to premium cloud "
-     "services. Needs a dedicated workstation or server; slower answers.",
-     "RAM: 64 GB+  |  GPU: 40-48 GB VRAM  |  Server/WS"),
 ]
+# Bigger models (qwen2.5:72b…) are not among the default cards: they can still be found by name.
+# One name and colour per tier; the embedding models have one more tier than the text models.
+TIERS = ["LIGHT", "BALANCED", "RECOMMENDED", "ADVANCED", "MAXIMUM QUALITY"]
 BADGE_IDS = ["badge_light", "badge_balanced", "badge_default", "badge_advanced", "badge_max"]
 
 MODELS_NOTE = (
@@ -770,7 +769,7 @@ def manifest_size(name):
     r.raise_for_status()
     data = r.json()
     layers = data.get("layers", [])
-    return True, sum(int(l.get("size", 0)) for l in layers) or None
+    return True, sum(int(layer.get("size", 0)) for layer in layers) or None
 
 
 def _lookup(name):
@@ -1033,7 +1032,7 @@ def run_stream(job, argv, password=None, timeout=1800):
             log("  → timed out\n" + "\n".join(tail), "ERR")
             return 124, "\n".join(tail + ["(timed out)"])
     proc.wait()
-    log(f"  → exit {proc.returncode}" + (f"\n" + "\n".join(tail) if proc.returncode else ""),
+    log(f"  → exit {proc.returncode}" + ("\n" + "\n".join(tail) if proc.returncode else ""),
         "OK" if proc.returncode == 0 else "ERR")
     return proc.returncode, "\n".join(tail)
 
@@ -1729,7 +1728,7 @@ class SkaiManager(QtWidgets.QWidget):
         lay.addWidget(note("ⓘ  " + MODELS_NOTE))
 
         lay.addSpacing(6)
-        lay.addWidget(label("QWEN 2.5 FAMILY  ·  THE MODELS OFFERED BY THE SETUP WIZARD", "section"))
+        lay.addWidget(label("SKAI'S DEFAULT MODELS", "section"))
         grid = QtWidgets.QGridLayout()
         grid.setSpacing(8)
         self.cards = {}

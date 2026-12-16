@@ -30,8 +30,8 @@ already have newer updates: they reach Skorpion OS with its next version.
     guide, or Alt + F9) can install everything later, then closes the wizard (Cancel or Esc go back).
   - **Text model**: the model the apps talk with. The first card, **Ollama of another PC**, installs
     nothing and links this computer to another one's Ollama, like SKAI Manager's Remote PC; then the
-    Qwen 2.5 cards (3B, 7B, 14B *recommended*, 32B), each with its hardware needs; 72B is only in SKAI
-    Manager. Under the cards, always in view, any model of the Ollama library can be chosen by name
+    Qwen 2.5 cards (3B, 7B, 14B *recommended*, 32B), each with its hardware needs (bigger ones, such as
+    qwen2.5:72b, by name). Under the cards, always in view, any model of the Ollama library can be chosen by name
     (see *Model names* below).
   - **Secondary models**: optional extra models; for now the embedding models of SKAI Manager (search
     by meaning), with the one of the same tier as the text model preselected, or none.
@@ -52,7 +52,7 @@ already have newer updates: they reach Skorpion OS with its next version.
     Turn SKAI on or off for all apps at once or for one app, and choose the model of each app: the chat
     model and, for the apps that search by meaning (sk_notes), the embedding model or none.
     **Automatic** (the default) is the installed model with the most parameters, as before.
-  - **Models**: download a Qwen 2.5 model (3B, 7B, 14B *recommended*, 32B, 72B), an embedding model
+  - **Models**: download one of *SKAI's default models* (Qwen 2.5 3B, 7B, 14B *recommended*, 32B), an embedding model
     or any model of the Ollama library by name (see *Model names* below), and remove models. Each installed model shows
     whether it is a chat or an embedding model and which apps use it.
   - **On / Off**: stops or starts the local `ollama.service`.
