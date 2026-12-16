@@ -542,7 +542,7 @@ def ollama_cli_version():
     """Version of the installed ollama program ('' when missing), also while the service is off."""
     if not shutil.which("ollama"):
         return ""
-    rc, out = run(["ollama", "--version"], timeout=10)
+    _rc, out = run(["ollama", "--version"], timeout=10)
     m = re.search(r"(\d+\.\d+[\w.+-]*)\s*$", out.splitlines()[-1] if out else "")
     return m.group(1) if m else ""
 
@@ -2923,7 +2923,7 @@ class SkaiManager(QtWidgets.QWidget):
     def connect_remote(self):
         if self.busy_job or not self.remote_test:
             return
-        host, port, res = self.remote_test
+        host, port, _res = self.remote_test
         st = self.state or {}
         local = ""
         if st.get("installed"):
@@ -3009,7 +3009,7 @@ class NotYet(QtWidgets.QWidget):
         lay.addWidget(label(
             "The SKAI setup is not finished yet.\n\n"
             "SKAI Manager becomes available once the SKAI setup wizard has run "
-            "(it opens by itself at login). Complete it, or choose “Don't install SkAi”, "
+            "(it opens by itself at login). Complete it, or choose “Don't install SKAI”, "
             "then press Alt+F9 again.", "muted", wrap=True))
         row = QtWidgets.QHBoxLayout()
         row.addStretch()

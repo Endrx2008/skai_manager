@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QProgressBar, QFrame, QLineEdit, QDialogButtonBox,
     QScrollArea, QSizePolicy, QPlainTextEdit, QCheckBox
 )
-from PySide6.QtCore import Qt, Signal, Slot, QObject, QThread, QEventLoop, QTimer
+from PySide6.QtCore import Qt, Signal, Slot, QObject, QThread, QEventLoop, QTimer, QEvent
 from PySide6.QtGui import QColor, QPalette, QGuiApplication, QKeySequence, QShortcut
 
 
@@ -63,11 +63,20 @@ STYLESHEET = ""
 
 # ─────────────────────────── MODELS ────────────────────────────
 # Text models: SKAI Manager's Qwen 2.5 family, (ollama_tag, display_name, size, badge, description, hw)
-MODELS = skm.MODELS
-BADGE_IDS = skm.BADGE_IDS          # one colour per tier: LIGHT, BALANCED, RECOMMENDED, ADVANCED, MAXIMUM
+# SKAI Manager's Qwen 2.5 family without its heaviest model (72B): the wizard never offers it,
+# whatever the PC; SKAI Manager still can.
+def _params(tag):
+    """'qwen2.5:72b' -> 72.0 (billions of parameters)."""
+    m = re.search(r":(\d+(?:\.\d+)?)b$", tag or "")
+    return float(m.group(1)) if m else 0.0
 
-# tag of the currently selected model (default: 14b, RECOMMENDED)
-_DEFAULT_MODEL_IDX = 2
+
+_HEAVIEST = max(range(len(skm.MODELS)), key=lambda i: _params(skm.MODELS[i][0]))
+MODELS = [m for i, m in enumerate(skm.MODELS) if i != _HEAVIEST]
+BADGE_IDS = [b for i, b in enumerate(skm.BADGE_IDS) if i != _HEAVIEST]   # one colour per tier
+
+# the card selected at first: RECOMMENDED (14B)
+_DEFAULT_MODEL_IDX = next((i for i, m in enumerate(MODELS) if m[3] == "RECOMMENDED"), 0)
 
 # Two more choices on the text model page: the Ollama of another PC (first card of the list) and a
 # model of the Ollama library found by name (the field under the cards).
@@ -103,9 +112,10 @@ def _embed_choices():
         size = parts[2] if len(parts) > 2 else ""
         what = parts[3] if len(parts) > 3 else ""
         desc = (what[:1].upper() + what[1:] + ". " if what else "") + _EMBED_FOR.get(tag, "")
-        badge = MODELS[i][3] if i < len(MODELS) else ""
-        out.append((tag, name, size, badge, desc.strip(), f"Goes with the {MODELS[i][3]} text model"
-                    if i < len(MODELS) else ""))
+        tier = skm.MODELS[i] if i < len(skm.MODELS) else None
+        badge = tier[3] if tier else ""
+        out.append((tag, name, size, badge, desc.strip(), f"Goes with the {tier[3]} text model"
+                    if tier in MODELS else ""))
     return out
 
 
@@ -1095,11 +1105,50 @@ class SetupWorker(QObject):
 
 
 # ──────────────────────────── UI ────────────────────────────────
+class _WrapLabel(QLabel):
+    """A label that wraps its text and is exactly as tall as the lines it needs at its real width.
+    A plain wrapping QLabel outside a scroll area asks for the height of a guessed width, which leaves
+    big empty gaps (or cuts lines) on narrow or wide windows."""
+
+    def __init__(self, text=""):
+        super().__init__(text)
+        self.setWordWrap(True)
+
+    def _fit(self):
+        if self.width() <= 0:
+            return
+        if self.textFormat() == Qt.TextFormat.RichText or "<" in self.text():
+            h = QLabel.heightForWidth(self, self.width())
+        else:   # plain text: the real lines (QLabel's own guess is too tall for short texts)
+            m = self.contentsMargins()
+            w = self.width() - m.left() - m.right()
+            h = (self.fontMetrics().boundingRect(0, 0, max(w, 1), 100000, Qt.TextFlag.TextWordWrap,
+                                                 self.text()).height() + m.top() + m.bottom()
+                 if self.text() else 0)
+        if h >= 0 and h != self.minimumHeight():
+            self.setFixedHeight(h)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._fit()        # a new objectName/theme changes the font size, not the width
+
+    def hasHeightForWidth(self):
+        return False            # the layouts use the fixed height set by _fit(), not a guess of theirs
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def setText(self, text):
+        super().setText(text)
+        self._fit()
+
+
 def _label(text, obj=None, wrap=True):
-    lbl = QLabel(text)
+    lbl = _WrapLabel(text) if wrap else QLabel(text)
     if obj:
         lbl.setObjectName(obj)
-    lbl.setWordWrap(wrap)
     return lbl
 
 
@@ -1122,6 +1171,7 @@ class SkaiSetupWindow(QMainWindow):
         self._custom = None            # {"tag", "size"} of the model chosen by name
         self._search_text = ""         # what the user wrote in the by-name field
         self._versions_for = None      # (name, versions) shown under the by-name field
+        self._custom_req = None        # the model name being checked on ollama.com (the last choice)
         self._screen = None
         self._remote_text = ""         # what the user wrote on the remote PC page
         self._remote_ok = None         # (host, port, test result) of the last good TEST
@@ -1140,6 +1190,9 @@ class SkaiSetupWindow(QMainWindow):
         self._after_net = self._show_welcome   # where the wizard goes once Internet works
         self._net_back = None          # the page "← Back" of the network page goes to, None = none
         self._lan_only = False         # no Internet: only the Ollama of a PC on the local network
+        self._closing = False          # the wizard is closing for good (it already removed itself)
+        self._asking_close = False     # the “Don't install SKAI” question is open
+        self._finished = False         # the last page (setup completed or failed) is shown
         self._build_ui()
         LOG.bus.line.connect(self._append_log)
         log(f"Wizard started (user {getpass.getuser()}, Python {sys.version.split()[0]})")
@@ -1289,6 +1342,7 @@ class SkaiSetupWindow(QMainWindow):
         return result["ok"]
 
     def _clear_content(self):
+        self.content.setSpacing(-1)            # the default gap of the pages; _page() sets 0
         while self.content.count():
             item = self.content.takeAt(0)
             if item.widget():
@@ -1326,6 +1380,17 @@ class SkaiSetupWindow(QMainWindow):
     def _call_over(self, call, relay):
         self._calls.discard((call, relay))
         relay.deleteLater()
+
+    def _page(self):
+        """The scrolling body of a page: everything but the buttons at the bottom. On a small screen
+        (or with the LOG panel open) the page scrolls instead of squeezing or cutting its text."""
+        self.content.setSpacing(0)   # only the explicit spacings: the default 24 px between every
+        body = QVBoxLayout()         # item ate the room of the cards on a small screen
+        body.setContentsMargins(0, 0, 10, 0)
+        body.setSpacing(0)
+        area = self._scroll(body)
+        self.content.addWidget(area, 1)
+        return body, area
 
     @staticmethod
     def _scroll(inner_layout):
@@ -1469,22 +1534,23 @@ class SkaiSetupWindow(QMainWindow):
     def _show_network(self):
         self._screen = self._show_network
         self._clear_content()
-        self.content.addWidget(_label("NO INTERNET CONNECTION", "section"))
-        self.content.addSpacing(6)
-        self.content.addWidget(_label(
+        body, _area = self._page()
+        body.addWidget(_label("NO INTERNET CONNECTION", "section"))
+        body.addSpacing(6)
+        body.addWidget(_label(
             f"SKAI downloads Ollama and the models from the Internet, but {PING_HOST} (Cloudflare) "
             "does not answer. Connect to a network here: it is saved in the system, so it connects "
-            "by itself at the next logins and after a reboot. Without a connection, the wizard "
-            "starts again at the next login.", "hint"))
-        self.content.addSpacing(10)
+            "by itself at the next logins and after a reboot. Without a connection, “Don't install "
+            "SKAI” removes the wizard: SKAI Manager installs everything later.", "hint"))
+        body.addSpacing(10)
         text, kind = self._net_msg
         self._net_lbl = _label(text, kind)
         self._net_lbl.setVisible(bool(text))
-        self.content.addWidget(self._net_lbl)
-        self.content.addSpacing(8)
+        body.addWidget(self._net_lbl)
+        body.addSpacing(8)
         if self._net is not None and self._net.get("kind") in ("portal", "lan"):
-            self.content.addWidget(self._no_internet_banner(self._net["kind"]))
-            self.content.addSpacing(12)
+            body.addWidget(self._no_internet_banner(self._net["kind"]))
+            body.addSpacing(12)
 
         cards = QVBoxLayout()
         cards.setContentsMargins(0, 0, 8, 0)
@@ -1518,7 +1584,7 @@ class SkaiSetupWindow(QMainWindow):
                                            "A network that does not show its name: write it.", "",
                                            False, lambda: self._wifi_clicked(None)))
         cards.addStretch()
-        self.content.addWidget(self._scroll(cards), 1)
+        body.addLayout(cards)
         self.content.addSpacing(14)
 
         row = QHBoxLayout()
@@ -1526,12 +1592,13 @@ class SkaiSetupWindow(QMainWindow):
         self._btn_net_check = _button("  Check again  ", "primary",
                                       lambda: self._check_internet(self._after_net, self._net_back))
         row.addWidget(self._btn_net_check)
-        self._btn_net_refresh = _button("Refresh", "secondary", lambda: self._net_refresh(rescan=True))
+        self._btn_net_refresh = _button("Refresh", "secondary",
+                                        lambda: self._net_refresh(rescan=True, classify=False))
         row.addWidget(self._btn_net_refresh)
         if self._net_back is not None:
             row.addWidget(_button("← Back", "secondary", self._net_back))
         row.addStretch()
-        row.addWidget(_button("I have no connection", "secondary", self._no_connection))
+        row.addWidget(_button("Don't install SKAI", "secondary", self._dont_install))
         self.content.addLayout(row)
         for b in (self._btn_net_check, self._btn_net_refresh):
             b.setEnabled(not self._net_busy)
@@ -1555,13 +1622,12 @@ class SkaiSetupWindow(QMainWindow):
         lay.addWidget(_label(title, "section"))
         lay.addWidget(_label(
             text + "\n\nYou can still use the Ollama of another PC on this same network (nothing is "
-            "downloaded here). Or don't install SKAI now: the wizard removes itself and, once you are "
-            "connected to the Internet normally, SKAI Manager (launcher, guide or Alt+F9) installs "
-            "everything this wizard installs.", "hint"))
+            "downloaded here). Or press “Don't install SKAI” below: the wizard removes itself and, once "
+            "you are connected to the Internet normally, SKAI Manager (launcher, guide or Alt+F9) "
+            "installs everything this wizard installs.", "hint"))
         row = QHBoxLayout()
         row.setSpacing(16)
         row.addWidget(_button("  Continue on the local network  →", "primary", self._continue_lan))
-        row.addWidget(_button("Don't install SKAI", "secondary", self._dont_install))
         row.addStretch()
         lay.addSpacing(4)
         lay.addLayout(row)
@@ -1580,18 +1646,22 @@ class SkaiSetupWindow(QMainWindow):
         self._net_refresh()
 
     def _dont_install(self):
-        if self._net_busy:
+        if self._net_busy or self._asking_close:
             return
+        self._asking_close = True
         overlay = NoAiOverlay(
-            self.centralWidget(), title="Don't install SKAI now",
-            text="Skorpion OS works without AI too: the SKAI features of the apps stay off for now.\n\n"
-                 "With OK this wizard removes itself. Then connect to the Internet as usual (for a "
-                 "network with a login page: open the browser and log in) and open SKAI Manager, "
-                 "from the launcher, the guide or with Alt+F9: it installs everything this wizard "
-                 "installs (Ollama, the models, the Ollama of another PC, the SKAI apps setup).\n\n"
+            self.centralWidget(), title="Don't install SKAI",
+            text="Skorpion OS works without AI too: the SKAI features of the apps stay off.\n\n"
+                 "With OK this wizard removes itself and does not come back. If you change your mind, "
+                 "SKAI Manager does it: connect to the Internet as usual (for a network with a login "
+                 "page: open the browser and log in) and open SKAI Manager, from the launcher, the "
+                 "guide or with Alt+F9. It installs everything this wizard installs (Ollama, the "
+                 "models, the Ollama of another PC, the SKAI apps setup).\n\n"
                  "Cancel (or Esc) goes back.",
             ok_text="  OK, remove the wizard  ")
-        if self._run_overlay(overlay):
+        ok = self._run_overlay(overlay)
+        self._asking_close = False
+        if ok:
             log("Don't install SKAI: the wizard removes itself, SKAI Manager takes over")
             self._screen = None
             self._clear_content()
@@ -1642,7 +1712,10 @@ class SkaiSetupWindow(QMainWindow):
             self._btn_net_check.setEnabled(not busy)
             self._btn_net_refresh.setEnabled(not busy)
 
-    def _net_refresh(self, rescan=False):
+    def _net_refresh(self, rescan=False, classify=True):
+        """Reads the networks again. classify=False (the Refresh button) only reads the list: the
+        notice about the kind of network (login in the browser, local only) goes away until the next
+        “Check again” or connection."""
         if self._net_busy:
             return
         self._set_net_busy(True)
@@ -1657,23 +1730,19 @@ class SkaiSetupWindow(QMainWindow):
             if self._screen == self._show_network:
                 self._show_network()
 
-        self._start_call(nm_scan_kind, rescan, done=done,
+        self._start_call(nm_scan_kind if classify else nm_scan, rescan, done=done,
                          failed=lambda msg: (self._set_net_busy(False),
                                              self._set_net_msg(f"Could not read the networks: {msg}", "error")))
-
-    def _no_connection(self):
-        """"I have no connection": the same as "Next time" on the first page — the wizard closes and
-        starts again at the next login."""
-        log("No connection: the wizard closes and starts again at the next login")
-        QApplication.quit()
 
     def _wifi_clicked(self, net, error=""):
         if self._net_busy:
             return
         if net is not None and net["in_use"]:
-            self._set_net_msg(f"Already connected to {net['ssid']}, but the Internet does not answer: "
-                              "the network may need a login in the browser, or have no Internet. "
-                              "Try another network, or “Check again”.", "error")
+            # already on it: no new connection, only what kind of network it is (the notice with
+            # “Continue on the local network” comes back)
+            log(f"{net['ssid']}: already connected, checking the kind of network again")
+            self._set_net_msg(f"Already connected to {net['ssid']}, but the Internet does not answer.", "error")
+            self._net_refresh(classify=True)
             return
         if net is not None and (net["open"] or (net["saved"] and not error)):
             self._nm_action(nm_wifi_connect, net["ssid"], None, False, label=net["ssid"], net=net)
@@ -1695,8 +1764,9 @@ class SkaiSetupWindow(QMainWindow):
             self._set_net_msg(f"No cable in {eth['dev']}: plug it in, then press “Refresh”.", "error")
             return
         if eth["state"].startswith("connected"):
-            self._set_net_msg(f"{eth['dev']} is connected, but the Internet does not answer. "
-                              "Check the router, or try Wi-Fi.", "error")
+            log(f"{eth['dev']}: already connected, checking the kind of network again")
+            self._set_net_msg(f"{eth['dev']} is connected, but the Internet does not answer.", "error")
+            self._net_refresh(classify=True)
             return
         self._nm_action(nm_device_connect, eth["dev"], label=f"the cable network {eth['dev']}")
 
@@ -1788,7 +1858,6 @@ class SkaiSetupWindow(QMainWindow):
         row.setSpacing(16)
         row.addWidget(_button("  Choose and install  →", "primary", self._show_model_select))
         row.addStretch()
-        row.addWidget(_button("Next time  (no internet right now)", "secondary", self._no_connection))
         row.addWidget(_button("Use the OS without AI", "secondary", self._no_ai))
         self.content.addLayout(row)
         self.content.addStretch()
@@ -1799,13 +1868,15 @@ class SkaiSetupWindow(QMainWindow):
         log("Page: text model")
         self._clear_content()
 
-        self.content.addWidget(_label("STEP 1 OF 2  ·  TEXT MODEL", "section"))
-        self.content.addSpacing(6)
-        self.content.addWidget(_label(
+        body, area = self._page()
+        self._model_area = area
+        body.addWidget(_label("STEP 1 OF 2  ·  TEXT MODEL", "section"))
+        body.addSpacing(6)
+        body.addWidget(_label(
             "The model SKAI talks with in every app. Bigger models answer better but need more RAM "
             "and disk: RECOMMENDED fits most desktops, on a laptop take BALANCED or LIGHT. A light PC "
             "can also use the Ollama of a more powerful one (first card).", "hint"))
-        self.content.addSpacing(12)
+        body.addSpacing(12)
 
         # the cards: the remote PC first, then the Qwen 2.5 family
         cards = QVBoxLayout()
@@ -1825,22 +1896,24 @@ class SkaiSetupWindow(QMainWindow):
             cards.addWidget(card)
             self._model_card_frames[idx] = card
         cards.addStretch()
-        area = self._scroll(cards)
-        self.content.addWidget(area, 1)
-        self.content.addSpacing(14)
-        # the chosen card stays in view when the page gets its size or the area changes height
-        # (14B is below the fold on small screens)
+        body.addLayout(cards)
+        body.addSpacing(20)
+        # the chosen card comes into view while the page gets its size (14B is below the fold on
+        # small screens); later changes (the versions appearing) do not move the page back to it
+        self._page_shown = time.time()
         area.verticalScrollBar().rangeChanged.connect(lambda _lo, _hi, a=area: self._chosen_in_view(a))
 
-        # a model of the Ollama library by name (always shown). The suggestion list under the field
-        # is the only list: Enter (or a click on a suggestion) checks the name and goes on.
+        body.addStretch()
+        # a model of the Ollama library by name: under the cards, out of the scrolling part, so it is
+        # always in view and nobody thinks the cards are the only choice. The suggestion list under
+        # the field is the only list: Enter (or a click on a suggestion) checks the name and goes on.
+        self.content.addSpacing(12)
         self.content.addWidget(_label("OR INSTALL A MODEL BY NAME", "section"))
         self.content.addSpacing(4)
         self.content.addWidget(_label(
-            "Any model of the Ollama library (ollama.com/library), e.g. llama3.2, mistral, gemma3, "
-            "phi4, or an exact name such as qwen2.5:7b. A list of matching models opens while you "
-            "type: pick one with the arrows or the mouse, then Enter. A model with more versions "
-            "shows them under the field (1b, 3b, 8b…): click the one you want.", "hint"))
+            "Not only the cards above: any model of the Ollama library (ollama.com/library), e.g. "
+            "llama3.2, mistral, gemma3. Suggestions open while you type; a model with more versions "
+            "shows them under the field (1b, 3b, 8b…).", "hint"))
         self.content.addSpacing(6)
         self._search_edit = QLineEdit(self._search_text)
         self._search_edit.setPlaceholderText("Model name…  (Enter to choose it)")
@@ -1874,6 +1947,8 @@ class SkaiSetupWindow(QMainWindow):
             self._show_versions(*self._versions_for)
 
     def _chosen_in_view(self, area):
+        if time.time() - self._page_shown > 1.0:
+            return
         frame = self._model_card_frames.get(self._selected_model_idx)
         if frame is not None:
             area.ensureWidgetVisible(frame, 0, 8)
@@ -1920,7 +1995,7 @@ class SkaiSetupWindow(QMainWindow):
                 QTimer.singleShot(500, self._check_list)   # still downloading the list
                 return
             self._custom_failed("No Internet connection: the list of models can't be shown. "
-                                "Check the connection, or use “Next time” on the first page.")
+                                "Check the connection and try again.")
         elif self._custom_lbl.objectName() == "error":
             self._show_custom()                  # the list works again: no stale message
 
@@ -1975,6 +2050,7 @@ class SkaiSetupWindow(QMainWindow):
         self._custom_lbl.setObjectName("hint")
         self._repolish(self._custom_lbl)
         self._custom_lbl.setText(f"Looking up {tag} on ollama.com…")
+        self._custom_req = tag       # only the last choice counts (two quick clicks on the versions)
 
         def work(_job, t):
             try:
@@ -1983,11 +2059,13 @@ class SkaiSetupWindow(QMainWindow):
                 return "offline", None
 
         def done(res, t=tag):
+            if t != self._custom_req:
+                log(f"Check of {t} ignored: {self._custom_req} was chosen after it")
+                return
             exists, size = res
             if exists == "offline":
                 self._custom_failed("No Internet connection: ollama.com can't be reached, so the model "
-                                    "can't be checked. Check the connection, or use “Next time” on the "
-                                    "first page.")
+                                    "can't be checked. Check the connection and try again.")
                 return
             if exists is False:
                 self._custom_failed(f"Model not found: Ollama has no downloadable model called “{t}”.")
@@ -2000,10 +2078,13 @@ class SkaiSetupWindow(QMainWindow):
                 QTimer.singleShot(600, self._go_on_with_custom)   # a moment to read "✓ Chosen"
 
         self._start_call(work, tag, done=done,
-                         failed=lambda msg: self._custom_failed(f"Could not check {tag}: {msg}"))
+                         failed=lambda msg, t=tag: t == self._custom_req
+                         and self._custom_failed(f"Could not check {t}: {msg}"))
 
     def _go_on_with_custom(self):
-        if self._screen == self._show_model_select and self._selected_model_idx == CUSTOM_IDX:
+        last = skm.short_name(skm.full_name(self._custom_req or ""))
+        if self._screen == self._show_model_select and self._selected_model_idx == CUSTOM_IDX \
+                and self._custom and self._custom["tag"] == last:   # not if another one was clicked since
             self._model_chosen()
 
     def _custom_failed(self, msg):
@@ -2128,14 +2209,16 @@ class SkaiSetupWindow(QMainWindow):
         log("Page: secondary models")
         self._clear_content()
 
-        self.content.addWidget(_label("STEP 2 OF 2  ·  SECONDARY MODELS", "section"))
-        self.content.addSpacing(6)
-        self.content.addWidget(_label(
+        body, _area = self._page()
+        body.addWidget(_label("STEP 2 OF 2  ·  SECONDARY MODELS", "section"))
+        body.addSpacing(6)
+        body.addWidget(_label(
             "Extra models that some SKAI features use besides the text model. They are optional: "
             "choose one per kind, or skip it. SKAI Manager can add or remove them later.", "hint"))
-        self.content.addSpacing(12)
+        body.addSpacing(12)
 
         tier = self._text_model()[4]
+        tier = None if tier is None else skm.MODELS.index(MODELS[tier])   # the embedding of that tier
         cards = QVBoxLayout()
         cards.setContentsMargins(0, 0, 8, 0)
         cards.setSpacing(8)
@@ -2155,14 +2238,15 @@ class SkaiSetupWindow(QMainWindow):
                                       lambda k=key: self._select_secondary(k, None))
             cards.addWidget(frames[None])
             for i, (_tag, name, size, badge, desc, hint) in enumerate(kind["choices"]):
-                frames[i] = self._card(name, size, badge, BADGE_IDS[i] if i < len(BADGE_IDS) else "badge_none",
+                frames[i] = self._card(name, size, badge,
+                                       skm.BADGE_IDS[i] if i < len(skm.BADGE_IDS) else "badge_none",
                                        desc, hint, self._secondary[key] == i,
                                        lambda k=key, n=i: self._select_secondary(k, n))
                 cards.addWidget(frames[i])
             self._secondary_frames[key] = frames
             cards.addSpacing(12)
         cards.addStretch()
-        self.content.addWidget(self._scroll(cards), 1)
+        body.addLayout(cards)
         self.content.addSpacing(14)
 
         self._buttons(_button("  Continue  →", "primary", self._show_confirm),
@@ -2312,6 +2396,7 @@ class SkaiSetupWindow(QMainWindow):
             success, "Setup completed successfully!" if success else f"Setup failed.\n\n{msg}"))
 
     def _show_finish(self, success: bool, msg: str):
+        self._finished = True
         log(("Page: setup completed" if success else f"Page: setup failed: {msg}"), "OK" if success else "ERR")
         self._screen = lambda: self._show_finish(success, msg)
         self._clear_content()
@@ -2377,8 +2462,25 @@ class SkaiSetupWindow(QMainWindow):
     def _close_only(self):
         """Closes the wizard and deletes the script."""
         log("Wizard closed")
+        self._closing = True
         self._delete_self()
         QApplication.quit()
+
+    def closeEvent(self, event):
+        """Closing the window (Alt+F4, the window manager) never leaves the wizard for the next login:
+        during the install it is refused, after it the wizard closes as with its Close button,
+        otherwise it asks the same as “Don't install SKAI”."""
+        if self._closing:
+            event.accept()
+            return
+        event.ignore()
+        if self._busy():
+            log("Close refused: the installation is running", "WARN")
+        elif self._finished:
+            self._close_only()
+        else:
+            log("Window closed by the window manager: asking “Don't install SKAI”")
+            QTimer.singleShot(0, self._dont_install)
 
     # ── Auto-delete of the script (+ svr_setup.py) ────────────────
     def _delete_self(self):

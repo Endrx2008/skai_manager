@@ -19,19 +19,20 @@ already have newer updates: they reach Skorpion OS with its next version.
   - **No Internet**: a page to connect to a network, with the cable and the Wi-Fi networks (signal,
     saved, open or locked, hidden network, Wi-Fi off). It uses NetworkManager (`nmcli`), so the network
     is saved in the system and connects by itself at the next logins and after a reboot; it asks for
-    the sudo password only if NetworkManager wants it. *I have no connection* does what *Next time*
-    does. Connected to a network that has no way out to the Internet (only local, or one that wants a
+    the sudo password only if NetworkManager wants it. *Refresh* reads the networks again. Connected to a network that has no way out to the Internet (only local, or one that wants a
     login in the browser, as in hotels), the page says which kind it is and offers *Continue on the
-    local network* (the Ollama of another PC on that network, then the setup goes on as usual) or
-    *Don't install SKAI* (the wizard deletes itself; once connected normally, SKAI Manager installs
-    everything the wizard installs).
-  - **First page**: *Choose and install*; *Next time* (no Internet now: the wizard comes back at the
-    next login); *Use the OS without AI*, which explains that SKAI Manager (in the launcher, in the
+    local network* (the Ollama of another PC on that network, then the setup goes on as usual); the
+    notice goes away with *Refresh* and comes back with *Check again*. *Don't install SKAI* removes
+    the wizard without installing anything: if you change your mind, SKAI Manager installs everything
+    the wizard installs. The wizard never stays for the next login: closing its window (Alt + F4)
+    asks the same question, and is refused while the installation runs.
+  - **First page** (only with Internet): *Choose and install*; *Use the OS without AI*, which explains that SKAI Manager (in the launcher, in the
     guide, or Alt + F9) can install everything later, then closes the wizard (Cancel or Esc go back).
   - **Text model**: the model the apps talk with. The first card, **Ollama of another PC**, installs
     nothing and links this computer to another one's Ollama, like SKAI Manager's Remote PC; then the
-    Qwen 2.5 cards (3B, 7B, 14B *recommended*, 32B, 72B), each with its hardware needs. Under the
-    cards any model of the Ollama library can be chosen by name (see *Model names* below).
+    Qwen 2.5 cards (3B, 7B, 14B *recommended*, 32B), each with its hardware needs; 72B is only in SKAI
+    Manager. Under the cards, always in view, any model of the Ollama library can be chosen by name
+    (see *Model names* below).
   - **Secondary models**: optional extra models; for now the embedding models of SKAI Manager (search
     by meaning), with the one of the same tier as the text model preselected, or none.
   - **Summary**, with the disk space check, then one install screen with a progress bar per step:

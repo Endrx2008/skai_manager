@@ -21,20 +21,21 @@ successiva.
   - **Niente Internet**: una pagina per collegarsi a una rete, con il cavo e le reti Wi-Fi (segnale,
     salvata, aperta o protetta, rete nascosta, Wi-Fi spento). Usa NetworkManager (`nmcli`), quindi la
     rete resta salvata nel sistema e si ricollega da sola ai login successivi e dopo un riavvio; chiede
-    la password di sudo solo se NetworkManager la vuole. *I have no connection* fa come *Next time*.
+    la password di sudo solo se NetworkManager la vuole. *Refresh* rilegge le reti.
     Se si è collegati a una rete che non arriva a Internet (solo locale, oppure che chiede un login nel
     browser, come negli hotel), la pagina dice di che tipo è e propone *Continue on the local network*
-    (l'Ollama di un altro PC sulla stessa rete, poi la configurazione va avanti come al solito) oppure
-    *Don't install SKAI* (la procedura si cancella; una volta collegati normalmente, SKAI Manager
-    installa tutto quello che installa la procedura).
-  - **Prima pagina**: *Choose and install*; *Next time* (niente Internet adesso: la procedura torna al
-    login successivo); *Use the OS without AI*, che spiega che SKAI Manager (nel launcher, nella guida o
+    (l'Ollama di un altro PC sulla stessa rete, poi la configurazione va avanti come al solito);
+    l'avviso sparisce con *Refresh* e torna con *Check again*. *Don't install SKAI* rimuove la
+    procedura senza installare nulla: se cambi idea, SKAI Manager installa tutto quello che installa la
+    procedura. La procedura non resta mai per il login successivo: chiudere la sua finestra (Alt + F4)
+    fa la stessa domanda, e durante l'installazione non è possibile.
+  - **Prima pagina** (solo con Internet): *Choose and install*; *Use the OS without AI*, che spiega che SKAI Manager (nel launcher, nella guida o
     con Alt + F9) può installare tutto più avanti, poi chiude la procedura (Cancel o Esc tornano indietro).
   - **Modello di testo**: il modello con cui parlano le app. La prima scheda, **Ollama di un altro PC**,
     non installa nulla e collega questo computer all'Ollama di un altro, come PC remoto di SKAI Manager;
-    poi le schede Qwen 2.5 (3B, 7B, 14B *consigliato*, 32B, 72B), ognuna con l'hardware che serve. Sotto
-    le schede si può scegliere per nome qualsiasi modello della libreria di Ollama (vedi *Nomi dei
-    modelli* più sotto).
+    poi le schede Qwen 2.5 (3B, 7B, 14B *consigliato*, 32B), ognuna con l'hardware che serve; il 72B è
+    solo in SKAI Manager. Sotto le schede, sempre in vista, si può scegliere per nome qualsiasi modello
+    della libreria di Ollama (vedi *Nomi dei modelli* più sotto).
   - **Modelli secondari**: modelli in più, facoltativi; per ora i modelli di embedding di SKAI Manager
     (ricerca per significato), con preselezionato quello della stessa fascia del modello di testo,
     oppure nessuno.
