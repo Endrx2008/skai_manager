@@ -110,12 +110,28 @@ def _embed_choices():
     return out
 
 
-# Secondary models: extra models some SKAI features use. One section per kind; for now only the
-# embedding models (more kinds, e.g. image recognition, can be added here as new entries).
+def _vision_choices():
+    """SKAI Manager's vision models as cards (they are not Ollama models: skai_vision.py)."""
+    vision = skm.skai_vision
+    return [(model, d["name"], vision.size_text(model), d["badge"], d["desc"], d["hw"])
+            for family, *_ in vision.FAMILIES for model in vision.family_models(family)
+            for d in (vision.MODELS[model],)]
+
+
+def _vision_default(tier):
+    """The vision model for the tier of the text model: Mirage for light PCs, else a Qwen."""
+    qwen = skm.skai_vision.family_models("qwen")
+    model = "mirage" if tier is None or tier < 1 else qwen[min(tier, len(qwen)) - 1]
+    return next(i for i, c in enumerate(_vision_choices()) if c[0] == model)
+
+
+# Secondary models: extra models some SKAI features use. One section per kind (more kinds can be
+# added here as new entries). "step" is the kind of the install step (SetupWorker._do_<step>).
 # "none" is the text of the card that skips the kind.
 SECONDARY = [
     {
         "key": "embedding",
+        "step": "secondary",
         "title": "EMBEDDING  ·  SEARCH BY MEANING",
         "desc": ("Lets SKAI search your notes by meaning, not only by their words (sk_notes: \"meeting\" "
                  "also finds \"appointment\"). It can't chat. Take the one of the same tier as your "
@@ -123,6 +139,19 @@ SECONDARY = [
         "none": ("No embedding model",
                  "Skip it: sk_notes then searches by words only. SKAI Manager can add one later."),
         "choices": _embed_choices(),
+    },
+    {
+        "key": "vision",
+        "step": "vision",
+        "title": "VISION  ·  WHAT IS IN YOUR PHOTOS",
+        "desc": ("Lets the gallery (sk_images) find your photos by what is in them, not only by their file "
+                 "names. It writes a short description into each photo, in the background, on this "
+                 "computer only. Three families, one model is enough: Qwen and Gemma write sentences, "
+                 "Mirage is tiny and the fastest, for PCs without a graphics card."),
+        "none": ("No vision model",
+                 "Skip it: the gallery then searches by file name only. SKAI Manager can add one later."),
+        "choices": _vision_choices(),
+        "default": _vision_default,
     },
 ]
 
@@ -1000,7 +1029,7 @@ class SetupWorker(QObject):
     """Installs the plan chosen in the wizard, one step after the other, with SKAI Manager's jobs.
 
     plan: [(kind, arg)] with kind 'ollama', 'remote' (arg (host, port)), 'model' (arg tag),
-    'secondary' (arg tag) or 'apps'. 'ollama', 'remote' and 'model' stop the setup when they
+    'secondary' (arg tag), 'vision' (arg model) or 'apps'. 'ollama', 'remote' and 'model' stop the setup when they
     fail; the others only leave a note on the last page."""
     progress = Signal(int, object, str)     # step, percent (None = unknown), text
     step_done = Signal(int, bool, str)      # step, ok, text for its bar
@@ -1062,6 +1091,13 @@ class SetupWorker(QObject):
 
     def _do_secondary(self, job, tag):
         return self._pull(job, tag)
+
+    def _do_vision(self, job, model):
+        name = skm.skai_vision.MODELS[model]["name"]
+        if skm.skai_vision.model_files(model):
+            return f"{name} is already installed ✓"
+        skm.job_vision_install(job, model)
+        return f"{name} ready ✓"
 
     def _do_apps(self, job, _arg):
         """Group 'skai' (write SKAI_ Memory), the SKAI_ Memory host of SKAI for Firefox, and the
@@ -2216,7 +2252,8 @@ class SkaiSetupWindow(QMainWindow):
         for kind in SECONDARY:
             key = kind["key"]
             if key not in self._secondary:   # preselect the one of the text model's tier
-                self._secondary[key] = tier if tier is not None and tier < len(kind["choices"]) \
+                self._secondary[key] = kind["default"](tier) if "default" in kind else \
+                    tier if tier is not None and tier < len(kind["choices"]) \
                     else min(_DEFAULT_MODEL_IDX, len(kind["choices"]) - 1)
             cards.addWidget(_label(kind["title"], "section"))
             cards.addWidget(_label(kind["desc"], "hint"))
@@ -2229,7 +2266,7 @@ class SkaiSetupWindow(QMainWindow):
             cards.addWidget(frames[None])
             for i, (_tag, name, size, badge, desc, hint) in enumerate(kind["choices"]):
                 frames[i] = self._card(name, size, badge,
-                                       skm.BADGE_IDS[i] if i < len(skm.BADGE_IDS) else "badge_none",
+                                       skm.BADGE_IDS[skm.TIERS.index(badge)] if badge in skm.TIERS else "badge_none",
                                        desc, hint, self._secondary[key] == i,
                                        lambda k=key, n=i: self._select_secondary(k, n))
                 cards.addWidget(frames[i])
@@ -2247,20 +2284,20 @@ class SkaiSetupWindow(QMainWindow):
         self._select_frames(self._secondary_frames[key], idx)
 
     def _secondary_tags(self):
-        """[(tag, name, size text)] of the chosen secondary models."""
+        """[(tag, name, size text, install step)] of the chosen secondary models."""
         out = []
         for kind in SECONDARY:
             idx = self._secondary.get(kind["key"])
             if idx is not None:
                 tag, name, size, *_ = kind["choices"][idx]
-                out.append((tag, name, size))
+                out.append((tag, name, size, kind["step"]))
         return out
 
     # ── Screen 4 — summary ─────────────────────────────────
     def _show_confirm(self):
         self._screen = self._show_confirm
         log("Page: summary" + ("" if self._remote else
-                               f" (secondary: {', '.join(t for t, _n, _s in self._secondary_tags()) or 'none'})"))
+                               f" (secondary: {', '.join(t for t, *_ in self._secondary_tags()) or 'none'})"))
         self._clear_content()
         self.content.addWidget(_label("READY TO INSTALL", "section"))
         self.content.addSpacing(12)
@@ -2278,7 +2315,7 @@ class SkaiSetupWindow(QMainWindow):
                      "  •  Ollama  (the engine, about 1-2 GB)",
                      f"  •  text model  {name}  ({size})"]
             need = OLLAMA_BYTES + (size_b or 0)
-            for _t, sname, ssize in self._secondary_tags():
+            for _t, sname, ssize, _step in self._secondary_tags():
                 lines.append(f"  •  secondary model  {sname}  ({ssize})")
                 need += _approx_bytes(ssize) or 0
             lines.append("  •  SKAI apps setup: SKAI_ Memory access, Firefox memory link, settings")
@@ -2333,8 +2370,8 @@ class SkaiSetupWindow(QMainWindow):
             tag = self._text_model()[0]
             plan = [("ollama", None), ("model", tag)]
             titles = ["Ollama", f"Text model  {tag}"]
-            for stag, _n, _s in self._secondary_tags():
-                plan.append(("secondary", stag))
+            for stag, _n, _s, step in self._secondary_tags():
+                plan.append((step, stag))
                 titles.append(f"Secondary model  {stag}")
         plan.append(("apps", None))
         titles.append("SKAI apps")

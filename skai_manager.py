@@ -14,12 +14,13 @@ does nothing).
              model for the apps that search by meaning).
   Models     download Ollama models (the wizard's Qwen 2.5 family, the
              embedding models, or any model found by name in the Ollama
-             library) and remove them.
-  On / Off   stop or start the local Ollama service.
+             library) and remove them; also the vision model that describes
+             the photos (skai_vision.py: it does not run in Ollama).
+  On / Off   stop or start the local Ollama service, and the engine of the vision models.
   Remote PC  use the Ollama of another computer instead of the local one
              (skai_remote.py forwards 127.0.0.1:11434 to it).
   Setup      install, remove or replace what the setup wizard installs:
-             Ollama, the embedding model, the SKAI_ Memory access (group
+             Ollama, the embedding and vision models, the SKAI_ Memory access (group
              'skai') and the memory link of SKAI for Firefox (skaifox-memory).
              So everything stays manageable after the wizard deleted itself,
              also when there was no Internet during the wizard.
@@ -59,6 +60,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # skcommon.py, skai_settings.py
 import skcommon  # noqa: E402
 import skai_settings  # noqa: E402
+import skai_vision  # noqa: E402
 from skcommon import PALETTES, FONT  # noqa: E402
 
 
@@ -603,6 +605,7 @@ def read_state():
         "cli_version": ollama_cli_version(),
         "group": group_state(),
         "skaifox": skaifox_state(),
+        "vision": skai_vision.installed(),
     }
     try:
         st["apps"], st["settings"] = read_apps_state()
@@ -872,6 +875,38 @@ def job_pull(job, name):
     if job.cancelled:
         raise Cancelled()
     raise RuntimeError("The download stopped before it was complete.")
+
+
+def job_vision_install(job, model):
+    """The vision model (photo descriptions): not in Ollama, in the user's folder, no root."""
+    def response(r):
+        job.response = r           # so that Cancel can close it
+    try:
+        return skai_vision.install(model, job.report, lambda: job.cancelled, response)
+    except Exception:
+        if job.cancelled:            # closing the connection can end in any error
+            raise Cancelled()
+        raise
+
+
+def job_vision_remove(_job, model):
+    skai_vision.remove(model)
+    data = skai_settings.read_settings()
+    apps = data.get("skai_apps")
+    changed = False
+    for entry in apps.values() if isinstance(apps, dict) else ():
+        if isinstance(entry, dict) and entry.get("vision_model") == model:
+            entry["vision_model"] = ""       # back to Automatic
+            changed = True
+    if changed:
+        save_suite_settings(data)
+
+
+def set_vision_engine(on):
+    """The switch of the vision models. The apps look at it by themselves: no service, no root."""
+    data = skai_settings.read_settings()
+    data["vision_enabled"] = bool(on)
+    save_suite_settings(data)
 
 
 def job_delete(job, names):
@@ -1788,6 +1823,41 @@ class SkaiManager(QtWidgets.QWidget):
         lay.addLayout(egrid)
 
         lay.addSpacing(6)
+        lay.addWidget(label("VISION MODELS  ·  WHAT IS IN YOUR PHOTOS", "section"))
+        lay.addWidget(label(
+            "They look at the pictures and describe them in a few words, so the gallery (sk_images) finds "
+            "them by content. Take the family you like: one model is enough. They run only on this "
+            "computer in their own engine, not in Ollama: turn it on or off in the ON / OFF tab. "
+            "Click an installed model to remove it.", "small", wrap=True))
+        self.vision_cards = {}
+        for family, family_name, about in skai_vision.FAMILIES:
+            lay.addWidget(label(f"<b>{family_name}</b>  ·  {about}", "small", wrap=True, rich=True))
+            vrow = QtWidgets.QGridLayout()
+            vrow.setSpacing(8)
+            for col, model in enumerate(skai_vision.family_models(family)):
+                data = skai_vision.MODELS[model]
+                card = ClickFrame()
+                card.setObjectName("card")
+                card.setCursor(Qt.CursorShape.PointingHandCursor)
+                card.setToolTip(f"{data['desc']}\n\n{data['hw']}\n\nClick to download or remove {data['name']}.")
+                cl = QtWidgets.QVBoxLayout(card)
+                cl.setContentsMargins(12, 10, 12, 10)
+                cl.setSpacing(4)
+                cl.addWidget(label(data["name"], "modelName", wrap=True))
+                badge = label(data["badge"], BADGE_IDS[TIERS.index(data["badge"])])
+                cl.addWidget(badge, alignment=Qt.AlignmentFlag.AlignLeft)
+                state = label(skai_vision.size_text(model), "small")
+                cl.addWidget(state)
+                card.state_label = state
+                card.size_text = skai_vision.size_text(model)
+                card.clicked.connect(lambda m=model: self.click_vision(m))
+                vrow.addWidget(card, 0, col)
+                self.vision_cards[model] = card
+            for col in range(3):
+                vrow.setColumnStretch(col, 1)
+            lay.addLayout(vrow)
+
+        lay.addSpacing(6)
         lay.addWidget(label("FIND A MODEL BY NAME", "section"))
         lay.addWidget(label("Any model of the Ollama library (ollama.com/library), e.g. "
                             "llama3.2, mistral, gemma3, phi4, or an exact name such as "
@@ -1841,6 +1911,23 @@ class SkaiManager(QtWidgets.QWidget):
             "(launcher assistant, Firefox extension, AI sidebars) don't work.<br><br>"
             "<b>Remove</b> (in the Models tab) deletes a model from disk: to use it again "
             "it has to be downloaded again."))
+
+        lay.addSpacing(10)
+        lay.addWidget(label("VISION ENGINE", "section"))
+        self.vision_state = label("…", "bigState")
+        lay.addWidget(self.vision_state)
+        self.vision_text = label("", "muted", wrap=True)
+        lay.addWidget(self.vision_text)
+        row = QtWidgets.QHBoxLayout()
+        self.btn_vision_engine = button("", "primary", self.toggle_vision_engine)
+        row.addWidget(self.btn_vision_engine)
+        row.addStretch()
+        lay.addLayout(row)
+        lay.addWidget(note(
+            "One switch for all the vision models (Qwen, Gemma, Mirage), apart from Ollama. The engine is "
+            "not a service: an app starts it only while it has pictures to describe, then it closes and "
+            "frees the memory. <b>Turn off</b> stops it at once (Mirage: after the picture it is on); the "
+            "models and the descriptions already made stay."))
         lay.addStretch()
         return self._scroll(page)
 
@@ -1957,6 +2044,15 @@ class SkaiManager(QtWidgets.QWidget):
         self._setup_button(self.row_embed, "OPEN THE MODELS TAB", "secondary",
                            lambda: self.tabs.setCurrentIndex(self.models_index), "Go to the MODELS tab")
         self.row_embed.buttons.addStretch()
+
+        self.row_vision = self._setup_row(
+            lay, "Vision model  ·  add-on",
+            "Describes your photos in a few words, so the gallery (sk_images) finds them by what is in "
+            "them. The wizard offers it after the chat model. It has its own engine, without Ollama, and "
+            "needs no password. Download, change or remove it in the MODELS tab.")
+        self._setup_button(self.row_vision, "OPEN THE MODELS TAB", "secondary",
+                           lambda: self.tabs.setCurrentIndex(self.models_index), "Go to the MODELS tab")
+        self.row_vision.buttons.addStretch()
 
         self.row_group = self._setup_row(
             lay, "SKAI_ Memory access",
@@ -2344,6 +2440,21 @@ class SkaiManager(QtWidgets.QWidget):
         combo.activated.connect(lambda _i, c=combo, a=app["id"], k=key: self._choose(a, k, c.currentData()))
         return combo
 
+    def _vision_combo(self, app, chosen, st):
+        have = st.get("vision") or []
+        combo = QtWidgets.QComboBox()
+        auto = skai_vision.pick()
+        combo.addItem(f"{AUTO}  ({skai_vision.MODELS[auto]['name']})" if auto in have else
+                      f"{AUTO}  (none installed: MODELS tab)", "")
+        for model in have:
+            combo.addItem(skai_vision.MODELS[model]["name"], model)
+        if chosen and chosen not in have:
+            combo.addItem(f"{chosen}  ·  not installed (uses Automatic)", chosen)
+        combo.setCurrentIndex(max(combo.findData(chosen), 0))
+        combo.setToolTip("Which vision model this app uses. Automatic = the biggest one installed.")
+        combo.activated.connect(lambda _i, c=combo, a=app["id"]: self._choose(a, "vision_model", c.currentData()))
+        return combo
+
     def _fill_apps(self, st):
         clear_layout(self.apps_box)
         settings = st.get("settings") or {}
@@ -2397,6 +2508,9 @@ class SkaiManager(QtWidgets.QWidget):
                 form.addWidget(label(title, "small"), r, 0)
                 form.addWidget(self._model_combo(app, kind, cfg[key], st), r, 1)
                 r += 1
+            if "vision" in app["models"]:
+                form.addWidget(label("Vision model", "small"), r, 0)
+                form.addWidget(self._vision_combo(app, cfg["vision_model"], st), r, 1)
             form.setColumnStretch(2, 1)
             fl.addLayout(form)
             self.apps_box.addWidget(row)
@@ -2427,6 +2541,11 @@ class SkaiManager(QtWidgets.QWidget):
             card.setProperty("installed", installed)
             card.state_label.setText(f"✓ installed  ·  {card.size_text}" if installed
                                      else card.size_text)
+            repolish(card)
+        for model, card in self.vision_cards.items():
+            have = model in (st.get("vision") or [])
+            card.setProperty("installed", have)
+            card.state_label.setText(f"✓ installed  ·  {card.size_text}" if have else card.size_text)
             repolish(card)
         if st["remote_on"]:
             self.qwen_hint.setText("Disabled while this computer uses the AI of another computer.")
@@ -2464,6 +2583,23 @@ class SkaiManager(QtWidgets.QWidget):
             self.btn_service.setText("TURN ON")
         self.service_state.setProperty("tone", tone)
         repolish(self.service_state)
+        self._fill_vision_engine(st)
+
+    def _fill_vision_engine(self, st):
+        names = [skai_vision.MODELS[m]["name"] for m in st.get("vision") or []]
+        on = skai_settings.app_config("", st.get("settings") or {})["vision"]
+        self.btn_vision_engine.setText("TURN OFF" if on else "TURN ON")
+        self.btn_vision_engine.setVisible(bool(names) or not on)
+        if not names:
+            state, text = "NO MODEL", "Download a vision model in the MODELS tab: its engine comes with it."
+        elif on:
+            state, text = "ON", f"Installed: {', '.join(names)}. sk_images uses it when there are new pictures."
+        else:
+            state, text = "OFF", "New pictures are not described until you turn it on."
+        self.vision_state.setText(state)
+        self.vision_text.setText(text)
+        self.vision_state.setProperty("tone", "ok" if state == "ON" else "off")
+        repolish(self.vision_state)
 
     def _fill_remote(self, st):
         cfg = st["remote_cfg"]
@@ -2684,6 +2820,10 @@ class SkaiManager(QtWidgets.QWidget):
                    ", ".join(embeds) if embeds else ("NONE" if st["api"] else "—"),
                    "ok" if embeds else ("off" if st["api"] else ""))
 
+        vision = st.get("vision") or []
+        names = [skai_vision.MODELS[m]["name"] for m in vision]
+        self._tone(self.row_vision.state_label, ", ".join(names) or "NONE", "ok" if names else "off")
+
         g = st["group"]
         if not g["exists"]:
             self._tone(self.row_group.state_label, "SK_NOTES NOT INSTALLED", "off")
@@ -2725,12 +2865,60 @@ class SkaiManager(QtWidgets.QWidget):
         self.btn_ollama_install.setEnabled(idle and not remote)
         self.btn_ollama_uninstall.setEnabled(idle and not remote)
         self.btn_group.setEnabled(idle)
-        for b in (self.btn_fox_install, self.btn_fox_file, self.btn_fox_remove):
+        for b in (self.btn_fox_install, self.btn_fox_file, self.btn_fox_remove, self.btn_vision_engine):
             b.setEnabled(idle)
+        for card in self.vision_cards.values():      # these don't need Ollama
+            card.setEnabled(idle)
         if remote:
             tip = "Disabled while this computer uses the AI of another one (REMOTE PC tab)."
             self.btn_ollama_install.setToolTip(tip)
             self.btn_ollama_uninstall.setToolTip(tip)
+
+    def click_vision(self, model):
+        if self.busy_job:
+            return
+        if not skai_vision.model_files(model):
+            self.install_vision(model)
+        elif skai_vision.removable(model):
+            self.remove_vision(model)
+        else:
+            self.info("Vision model", f"{skai_vision.MODELS[model]['name']} was installed by a system package: "
+                                      "remove it with your package manager.")
+
+    def install_vision(self, model):
+        data = skai_vision.MODELS[model]
+        name = data["name"]
+        if self.choose("Download", f"Download <b>{html.escape(name)}</b> ({skai_vision.size_text(model)})?<br><br>"
+                                   f"{html.escape(data['desc'])}<br><br>{html.escape(data['hw'])}",
+                       [("Download", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
+                        ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
+            return
+        self.start_action(job_vision_install, model, cancellable=True, title="Download failed",
+                          done=lambda _r: self.info(
+                              "Downloaded", f"{name} is installed. sk_images describes your photos with it in the "
+                              "background: with many photos the first time takes hours, or days on a slow PC."))
+
+    def remove_vision(self, model):
+        name = skai_vision.MODELS[model]["name"]
+        if self.choose("Remove the vision model",
+                       f"Delete <b>{html.escape(name)}</b> from disk?<br><br>The descriptions already made stay. "
+                       "Without another vision model new photos are no longer described.",
+                       [("Remove", QtWidgets.QMessageBox.ButtonRole.DestructiveRole),
+                        ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
+            return
+        self.start_action(job_vision_remove, model, title="Could not remove the vision model")
+
+    def toggle_vision_engine(self):
+        if self.busy_job or not self.state:
+            return
+        settings = skai_settings.read_settings()
+        try:
+            set_vision_engine(not skai_settings.app_config("", settings)["vision"])
+            self.state["settings"] = skai_settings.read_settings()
+        except OSError as e:
+            self.warn("Not saved", f"The choice could not be saved in {SUITE_SETTINGS_FILE}:\n{e}")
+            return
+        self._fill_vision_engine(self.state)
 
     def _setup_password(self, what):
         return self.ask_password(f"Root permissions are needed to {what}.")
@@ -2975,7 +3163,7 @@ class SkaiManager(QtWidgets.QWidget):
 
     def closeEvent(self, event):
         if self.busy_job:
-            if self.busy_job.fn is job_pull:
+            if self.busy_job.fn in (job_pull, job_vision_install):
                 if self.choose("Download running", "A download is running. Stop it and close?",
                                [("Stop and close", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
                                 ("Keep going", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:

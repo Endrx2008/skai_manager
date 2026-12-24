@@ -36,9 +36,11 @@ successiva.
     poi le schede Qwen 2.5 (3B, 7B, 14B *consigliato*, 32B), ognuna con l'hardware che serve (quelli più grandi,
     come qwen2.5:72b, per nome). Sotto le schede, sempre in vista, si può scegliere per nome qualsiasi modello
     della libreria di Ollama (vedi *Nomi dei modelli* più sotto).
-  - **Modelli secondari**: modelli in più, facoltativi; per ora i modelli di embedding di SKAI Manager
+  - **Modelli secondari**: modelli in più, facoltativi: i modelli di embedding di SKAI Manager
     (ricerca per significato), con preselezionato quello della stessa fascia del modello di testo,
-    oppure nessuno.
+    oppure nessuno; e il modello di visione che descrive le foto per la galleria
+    [sk_images](https://github.com/Endrx2008/sk_images): uno della famiglia Qwen 3.5 (2B, 4B, 9B), uno di
+    Gemma 4 (E2B, E4B, 12B), il piccolo Mirage, oppure nessuno.
   - **Riepilogo**, con il controllo dello spazio su disco, poi un'unica schermata di installazione con
     una barra di avanzamento per passo: Ollama (lo `install.sh` ufficiale, chiede la password di sudo,
     `OLLAMA_ORIGINS=*` perché browser e componenti aggiuntivi lo raggiungano), i modelli e le app SKAI:
@@ -61,14 +63,17 @@ successiva.
     embedding o qualsiasi modello della libreria di Ollama per nome (vedi *Nomi dei modelli* più sotto),
     e rimuove i modelli. Per ogni
     modello installato dice se è di chat o di embedding e quali app lo usano.
-  - **Acceso / Spento**: ferma o avvia il servizio locale `ollama.service`.
+    Ci sono anche i modelli di visione, per famiglia (Qwen 3.5, Gemma 4, Mirage); in **App** scegli quale usa un'app.
+  - **Acceso / Spento**: ferma o avvia il servizio locale `ollama.service` e, separatamente, il **motore di
+    visione**: un motore solo (llama.cpp) per tutti i modelli di visione Qwen e Gemma, scaricato con il primo.
+    Non dipende da Ollama, non apre porte di rete e gira solo mentre un'app ha foto da descrivere.
   - **PC remoto**: usa l'Ollama di un altro computer: `skai_remote.py`, avviato dal servizio utente
     `skai-remote.service`, ascolta su `127.0.0.1:11434` e passa ogni connessione a quel computer, così
     tutte le app continuano a funzionare senza modifiche. L'indirizzo è salvato in `~/.config/skai/remote.json`.
   - **Setup**: tutto ciò che installa la procedura guidata si può installare, sostituire o rimuovere
     qui, anche dopo che la procedura si è cancellata o se durante la procedura non c'era Internet: Ollama
-    (installa, sostituisci con l'ultima versione, disinstalla tenendo o cancellando i modelli), il modello
-    di embedding, l'accesso a SKAI_ Memory (gruppo `skai`) e `skaifox-memory` (dall'ultima release di
+    (installa, sostituisci con l'ultima versione, disinstalla tenendo o cancellando i modelli), i modelli
+    di embedding e di visione, l'accesso a SKAI_ Memory (gruppo `skai`) e `skaifox-memory` (dall'ultima release di
     skaifox, oppure da un file del pacchetto senza Internet: `.deb` su Debian, `.pkg.tar.zst` su Arch;
     usa apt o pacman, quello che c'è nel sistema). Se Ollama manca, SKAI Manager si apre su questa scheda.
   - È anche nel launcher (e nel menu di Cinnamon): `skorpion-skai-manager.desktop`, installato in
@@ -102,6 +107,7 @@ Internet serve per installare Ollama e scaricare i modelli; dopo, SKAI funziona 
 | `skai_manager.py` | SKAI Manager |
 | `skai_remote.py` | l'inoltro usato da PC remoto |
 | `skai_settings.py` | legge le scelte della scheda App e sceglie il modello; lo stesso file è copiato in ogni app SKAI in Python |
+| `skai_vision.py` | installa, toglie e trova i modelli di visione e il loro motore; lo stesso file è copiato in sk_images |
 | `SKAI_APPS.md` | cosa fa un'app per comparire nella scheda App e usare il modello scelto lì (in inglese) |
 | `skcommon.py` | temi (un solo tema per tutte le app SKAI, seguito subito) e riconoscimento del desktop, lo stesso file di [launcher](https://github.com/Endrx2008/launcher) |
 | `skorpion-skai-manager.desktop` | la voce di SKAI Manager nel launcher e nel menu (va in `~/.local/share/applications/`) |

@@ -33,8 +33,10 @@ already have newer updates: they reach Skorpion OS with its next version.
     Qwen 2.5 cards (3B, 7B, 14B *recommended*, 32B), each with its hardware needs (bigger ones, such as
     qwen2.5:72b, by name). Under the cards, always in view, any model of the Ollama library can be chosen by name
     (see *Model names* below).
-  - **Secondary models**: optional extra models; for now the embedding models of SKAI Manager (search
-    by meaning), with the one of the same tier as the text model preselected, or none.
+  - **Secondary models**: optional extra models: the embedding models of SKAI Manager (search
+    by meaning), with the one of the same tier as the text model preselected, or none; and the vision
+    model that describes the photos for the gallery [sk_images](https://github.com/Endrx2008/sk_images):
+    one of the family Qwen 3.5 (2B, 4B, 9B), of Gemma 4 (E2B, E4B, 12B), the tiny Mirage, or none.
   - **Summary**, with the disk space check, then one install screen with a progress bar per step:
     Ollama (official `install.sh`, asks for the sudo password, `OLLAMA_ORIGINS=*` so the browser and
     the add-ons can reach it), the models, and the SKAI apps: the user joins the group `skai` (the
@@ -55,13 +57,16 @@ already have newer updates: they reach Skorpion OS with its next version.
   - **Models**: download one of *SKAI's default models* (Qwen 2.5 3B, 7B, 14B *recommended*, 32B), an embedding model
     or any model of the Ollama library by name (see *Model names* below), and remove models. Each installed model shows
     whether it is a chat or an embedding model and which apps use it.
-  - **On / Off**: stops or starts the local `ollama.service`.
+    The vision models are here too, by family (Qwen 3.5, Gemma 4, Mirage); in **Apps** you choose which one an app uses.
+  - **On / Off**: stops or starts the local `ollama.service` and, apart from it, the **vision engine**: one
+    engine (llama.cpp) for all the Qwen and Gemma vision models, downloaded with the first of them. It does not
+    depend on Ollama, opens no network port and runs only while an app has pictures to describe.
   - **Remote PC**: use the Ollama of another computer: `skai_remote.py`, started by the user service
     `skai-remote.service`, listens on `127.0.0.1:11434` and passes every connection to that computer,
     so every app keeps working unchanged. The address is kept in `~/.config/skai/remote.json`.
   - **Setup**: everything the wizard installs can be installed, replaced or removed here, also after
     the wizard deleted itself or when there was no Internet during it: Ollama (install, replace with
-    the latest version, uninstall keeping or deleting the models), the embedding model, the SKAI_ Memory
+    the latest version, uninstall keeping or deleting the models), the embedding model, the vision model, the SKAI_ Memory
     access (group `skai`) and `skaifox-memory` (from the latest skaifox release, or from a package
     file without Internet: `.deb` on Debian, `.pkg.tar.zst` on Arch; it uses apt or pacman, whichever
     the system has). When Ollama is missing SKAI Manager opens on this tab.
@@ -95,6 +100,7 @@ The internet is needed to install Ollama and to download models; after that SKAI
 | `skai_manager.py` | SKAI Manager |
 | `skai_remote.py` | the forwarder used by Remote PC |
 | `skai_settings.py` | reads the choices of the Apps tab and picks the model; the same file is copied in every Python SKAI app |
+| `skai_vision.py` | installs, removes and finds the vision models and their engine; the same file is copied in sk_images |
 | `SKAI_APPS.md` | what an app does to appear in the Apps tab and use the model chosen there |
 | `skcommon.py` | themes (one theme for every SKAI app, followed live) and desktop detection, the same file as in [launcher](https://github.com/Endrx2008/launcher) |
 | `skorpion-skai-manager.desktop` | the launcher and menu entry of SKAI Manager (goes in `~/.local/share/applications/`) |
