@@ -1,161 +1,58 @@
 # Copyright (C) 2026 Enrico Miot (EndrX)
 # Licensed under GNU GPL v3 or later — see the LICENSE file or <https://www.gnu.org/licenses/>
 # SPDX-License-Identifier: GPL-3.0-or-later
+"""The vision model of SKAI: SigLIP 2 by Google (Apache-2.0), which turns pictures and words of many
+languages into numbers that can be compared. The gallery (sk_images) finds photos with it.
 
-"""SKAI vision models: the models that look at pictures and say what is in them (sk_images).
+The setup wizard and SKAI Manager install and remove it with this file; the apps only look for it in
+~/.local/share/skorpion-suite/vision/<ID>/ (or the same place under /usr/share, from a package) and
+download nothing. It does not run in Ollama, which has no models of this kind, but in ONNX Runtime
+inside the app: PACKAGES are the system packages that need to be there.
 
-One file, the same in every Python SKAI app (copy it as it is). SKAI Manager and the setup wizard
-install and remove the models with it, the apps find the one to use with pick() and model_files().
+The files come from Hugging Face at a fixed version and are checked with their SHA-256."""
 
-These models don't go through Ollama. They come in families, and the user takes the one they like:
-
-  Qwen, Gemma   run in one engine for all of them, llama.cpp (MIT): its llama-server, started by the
-                app that uses it on a private socket (no network port) and stopped when it is done
-  Mirage        tiny (Cactus Compute, Apache-2.0), with its own 2 MB engine library, for PCs where
-                the others are too slow
-
-The switch of SKAI Manager (ON / OFF tab, "vision_enabled" in the suite settings) turns all of them
-off and on. Everything is downloaded once, from Hugging Face and GitHub at fixed versions, and checked
-with its SHA-256; no root, no pip package, and no network at all when a model is used."""
-
+import fcntl
 import hashlib
+import importlib.util
+import json
+import mmap
 import os
 import pathlib
-import platform
 import shutil
-import subprocess
-import tarfile
+import sqlite3
 import time
-import zipfile
+import urllib.error
+import urllib.request
 
-HF = "https://huggingface.co"
+ID = "siglip2-b32-256"
+NAME = "SigLIP 2"
+BADGE = "RECOMMENDED"
+ABOUT = ("Finds photos by what they show, in your language: \"dog\", \"dinner by the sea\". It looks at each photo once, "
+         "in the background; then a search is quick.")
+HARDWARE = "RAM: 1 GB free  |  GPU: not needed  |  On an old laptop: about 0.6 seconds per photo"
+PACKAGES = {"apt": ["python3-onnxruntime", "python3-numpy"],
+            "pacman": ["python-onnxruntime-cpu", "python-numpy"]}
 
-# ── the engines: {processor: (url, size, sha256)} ─────────────────────────
-CACTUS_VERSION = "4.2.2"
-_CACTUS = (f"{HF}/Cactus-Compute/cactus/resolve/7a7cdaecce37d83bea9060a1b8be81daba02c00c/releases/"
-           f"{CACTUS_VERSION}/python/cactus_runtime-{CACTUS_VERSION}-py3-none-manylinux2014_")
-CACTUS = {
-    "x86_64": (_CACTUS + "x86_64.whl", 977019,
-               "b4dd0d35c755825046cb35590f340d55acdae2b1521dccc571349049446a5944"),
-    "aarch64": (_CACTUS + "aarch64.whl", 937998,
-                "835f97473f618e9c78d0453c71bada103aa67cdae5f7b12b425414cf8e8bed7d"),
+_HOST = ("https://huggingface.co/immich-app/ViT-B-32-SigLIP2-256__webli/resolve/"
+         "762c736d366fc253e9453021144f9fe71789b075/")
+# part: (path, size, sha256)
+FILES = {
+    "visual": ("visual/model.onnx", 378359772,
+               "e96b8a3d32ab1b683aa12c45312342b4a10d4befef5f195f5cf84eadf1938696"),
+    "textual": ("textual/model.onnx", 1129435819,
+                "ba6e09d2dbb3d7ac0f9e2935676db92dceebddfd06c1462b67019caa90eeea20"),
+    "words": ("textual/tokenizer.json", 34362885,
+              "220c63d496e0c14e63eb656c91e0215e926202e4c74b1f089e09f1920d779b04"),
 }
-LLAMA_VERSION = "b13675"         # the Vulkan build: it uses the graphics card when there is one, else the CPU
-_LLAMA = (f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_VERSION}/"
-          f"llama-{LLAMA_VERSION}-bin-ubuntu-vulkan-")
-LLAMA = {
-    "x86_64": (_LLAMA + "x64.tar.gz", 29504548,
-               "e887e155d90b7d3456eeca41de1d89844a408201a330802af34a9aa65f58c111"),
-    "aarch64": (_LLAMA + "arm64.tar.gz", 24938096,
-                "806c40e23d3c56bdf165526daa64be5f4ff40b2800af8447bc95d95425bf0956"),
-}
-
-# ── the families: (key, name, what it is like) ────────────────────────────
-FAMILIES = [
-    ("qwen", "Qwen 3.5", "Full sentences, the same family as the chat models. It wants a recent PC, better "
-                         "with a graphics card."),
-    ("gemma", "Gemma 4", "Full sentences too, by Google. Bigger downloads than Qwen."),
-    ("mirage", "Mirage", "Tiny and the fastest, for light PCs: a list of what it sees, with some mistakes."),
-]
+SIZE = sum(size for _path, size, _sha in FILES.values())
+SPARE = 500 * 10**6              # disk space left free by the installation
+EXTRA = max(size for _path, size, _sha in FILES.values()) + SPARE     # besides SIZE, while it installs
+# The models that described the photos before this one, and their engine: no app uses them any more
+OLD = ("qwen3.5-2b", "qwen3.5-4b", "qwen3.5-9b", "gemma4-e2b", "gemma4-e4b", "gemma4-12b", "mirage", "engine")
 
 
-def _hf(repo, revision, name, size, sha256):
-    return f"{HF}/{repo}/resolve/{revision}/{name}", size, sha256
-
-
-# One entry per model, the smallest of its family first. "files": name on disk -> (url, size, sha256)
-MODELS = {
-    "qwen3.5-2b": {
-        "family": "qwen", "name": "Qwen 3.5 2B", "params": "2B", "badge": "BALANCED",
-        "desc": "Short sentences about the photo, in English; you search in your language.",
-        "hw": "RAM: 4 GB free  |  GPU: optional  |  On an old laptop: 2-6 minutes per photo",
-        "files": {
-            "model.gguf": _hf("unsloth/Qwen3.5-2B-GGUF", "f6d5376be1edb4d416d56da11e5397a961aca8ae",
-                              "Qwen3.5-2B-Q4_K_M.gguf", 1280835840,
-                              "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223"),
-            "mmproj.gguf": _hf("unsloth/Qwen3.5-2B-GGUF", "f6d5376be1edb4d416d56da11e5397a961aca8ae",
-                               "mmproj-F16.gguf", 668227264,
-                               "7035e9cb8d7c6a9681d07eef9a364783e86ea4cd73faab2eabb4f43a101830c7")}},
-    "qwen3.5-4b": {
-        "family": "qwen", "name": "Qwen 3.5 4B", "params": "4B", "badge": "RECOMMENDED",
-        "desc": "More exact descriptions, better at names of things and at reading writing.",
-        "hw": "RAM: 6 GB free  |  GPU: 6 GB of memory recommended",
-        "files": {
-            "model.gguf": _hf("ggml-org/Qwen3.5-4B-GGUF", "8d43d974efc48399cb58957ad49c8b26bf5a109c",
-                              "Qwen3.5-4B-Q4_K_M.gguf", 3032091584,
-                              "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14"),
-            "mmproj.gguf": _hf("ggml-org/Qwen3.5-4B-GGUF", "8d43d974efc48399cb58957ad49c8b26bf5a109c",
-                               "mmproj-Qwen3.5-4B-Q8_0.gguf", 366894560,
-                               "5a5ba634d46f9888599963bfc52194eadf099e1efdbee46d71957d911cf62654")}},
-    "qwen3.5-9b": {
-        "family": "qwen", "name": "Qwen 3.5 9B", "params": "9B", "badge": "ADVANCED",
-        "desc": "The best descriptions of the family.",
-        "hw": "RAM: 10 GB free  |  GPU: 8-12 GB of memory needed for a usable speed",
-        "files": {
-            "model.gguf": _hf("unsloth/Qwen3.5-9B-GGUF", "3885219b6810b007914f3a7950a8d1b469d598a5",
-                              "Qwen3.5-9B-Q4_K_M.gguf", 5680522464,
-                              "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8"),
-            "mmproj.gguf": _hf("unsloth/Qwen3.5-9B-GGUF", "3885219b6810b007914f3a7950a8d1b469d598a5",
-                               "mmproj-F16.gguf", 918166080,
-                               "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f")}},
-    "gemma4-e2b": {
-        "family": "gemma", "name": "Gemma 4 E2B", "params": "E2B", "badge": "BALANCED",
-        "desc": "The small Gemma, made for laptops and phones.",
-        "hw": "RAM: 5 GB free  |  GPU: optional",
-        "files": {
-            "model.gguf": _hf("ggml-org/gemma-4-E2B-it-GGUF", "2a8538c2e2d4687953a86c422c7c623cfd022880",
-                              "gemma-4-E2B-it-Q4_0.gguf", 2841481184,
-                              "8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52"),
-            "mmproj.gguf": _hf("ggml-org/gemma-4-E2B-it-GGUF", "2a8538c2e2d4687953a86c422c7c623cfd022880",
-                               "mmproj-gemma-4-E2B-it-Q8_0.gguf", 557368096,
-                               "042cc2561806cd3b5cb5efb25cab76911e3100c43cc09d854904f921924b1429")}},
-    "gemma4-e4b": {
-        "family": "gemma", "name": "Gemma 4 E4B", "params": "E4B", "badge": "RECOMMENDED",
-        "desc": "More exact descriptions than E2B.",
-        "hw": "RAM: 8 GB free  |  GPU: 6-8 GB of memory recommended",
-        "files": {
-            "model.gguf": _hf("ggml-org/gemma-4-E4B-it-GGUF", "8903cb408c7df39cde2ed15fac397e6d7be92951",
-                              "gemma-4-E4B-it-Q4_0.gguf", 4590807392,
-                              "a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2"),
-            "mmproj.gguf": _hf("ggml-org/gemma-4-E4B-it-GGUF", "8903cb408c7df39cde2ed15fac397e6d7be92951",
-                               "mmproj-gemma-4-E4B-it-Q8_0.gguf", 559874848,
-                               "9257f21a0f5358204b4a612cff83fad2e56412f4f607f0049331ce60c0cf9d34")}},
-    "gemma4-12b": {
-        "family": "gemma", "name": "Gemma 4 12B", "params": "12B", "badge": "ADVANCED",
-        "desc": "The best descriptions of the family.",
-        "hw": "RAM: 12 GB free  |  GPU: 10-12 GB of memory needed for a usable speed",
-        "files": {
-            "model.gguf": _hf("ggml-org/gemma-4-12B-it-GGUF", "501d13dba70e3c02b1b12c78fd9e6b08ad413960",
-                              "gemma-4-12B-it-Q4_0.gguf", 7219673216,
-                              "3712b9bd32cae83a22f67ee7a4466d8d7a4f21646ac8a07d19bf9418e8767a70"),
-            "mmproj.gguf": _hf("ggml-org/gemma-4-12B-it-GGUF", "501d13dba70e3c02b1b12c78fd9e6b08ad413960",
-                               "mmproj-gemma-4-12B-it-Q8_0.gguf", 158987648,
-                               "6b1088334bda27d7f293dcf426c0efaf1f1f20b65415ea354b695dbed9a0d65d")}},
-    "mirage": {
-        "family": "mirage", "name": "Mirage", "params": "51M", "badge": "LIGHT",
-        "desc": "Names what is in the photo (\"street: tree, red sign\"). The choice for a PC without a "
-                "graphics card or with little RAM.",
-        "hw": "RAM: 200 MB  |  GPU: not used  |  Any 64-bit CPU",
-        "files": {
-            "mirage.cact": _hf("Cactus-Compute/mirage", "76c1e9e53381aca8fc3843c636216c96ff220122",
-                               "mirage.cact", 21611043,
-                               "4249a0f7515272ff76b9414bec17d7e7daf84b15b66c7fb4f17fce1e66f9f237")}},
-}
-CACTUS_LIB = "libcactus.so"
-SPARE = 500 * 10**6              # disk space left free by a download
-
-
-def family_models(family):
-    return [m for m, d in MODELS.items() if d["family"] == family]
-
-
-def uses_llama(model):
-    return MODELS[model]["family"] != "mirage"
-
-
-def size_text(model):
-    size = sum(f[1] for f in MODELS[model]["files"].values())
-    return f"~{size / 1e9:.1f} GB" if size >= 1e9 else f"~{size / 1e6:.0f} MB"
+def size_text():
+    return f"~{SIZE / 1e9:.1f} GB"
 
 
 # ── what is installed ─────────────────────────────────────────────────────
@@ -166,197 +63,209 @@ def user_dir():
     return base / "skorpion-suite" / "vision"
 
 
-def _dirs():
-    """Where a model can be: the user's folder, then the system ones (a package may ship it)."""
+def folder():
+    """The folder of the installed model, None when it is missing or not whole."""
     data = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
-    return [user_dir()] + [pathlib.Path(d) / "skorpion-suite" / "vision" for d in data.split(":") if d]
-
-
-def llama_server():
-    """The program of the engine of the Qwen and Gemma models, None when it is not installed."""
-    for folder in _dirs():
-        program = folder / "engine" / "llama-server"
-        if program.is_file():
-            return program
+    for base in [user_dir()] + [pathlib.Path(d) / "skorpion-suite" / "vision" for d in data.split(":") if d]:
+        if (base / ID / "ready").is_file():
+            return base / ID
     return None
 
 
-def _weights(model):
-    """(folder, [weight files]) of an installed model, None when it is missing or not whole."""
-    for folder in _dirs():
-        files = [folder / model / name for name in MODELS[model]["files"]]
-        try:
-            if all(f.stat().st_size == d[1] for f, d in zip(files, MODELS[model]["files"].values())):
-                return folder / model, files
-        except OSError:
-            continue
-    return None
-
-
-def model_files(model):
-    """[engine, weights…] of an installed model, None when it is not installed. The engine is the
-    library of Mirage or the llama-server program of the others."""
-    found = _weights(model) if model in MODELS else None
-    if not found:
-        return None
-    engine = llama_server() if uses_llama(model) else found[0] / CACTUS_LIB
-    return [engine] + found[1] if engine and engine.is_file() else None
+def engine():
+    """Whether PACKAGES are installed."""
+    importlib.invalidate_caches()
+    return all(importlib.util.find_spec(m) for m in ("numpy", "onnxruntime"))
 
 
 def installed():
-    """The ids of the installed vision models."""
-    return [m for m in MODELS if model_files(m)]
+    return folder() is not None and engine()
 
 
-def removable(model):
+def removable():
     """True when the installed copy is the user's one (a system one belongs to its package)."""
-    found = _weights(model)
-    return bool(found) and found[0].parent == user_dir()
+    return folder() == user_dir() / ID
 
 
-def pick(chosen=""):
-    """The model an app uses: the chosen one when it is installed, else the biggest one. "" for none."""
-    have = installed()
-    if chosen in have:
-        return chosen
-    return max(have, key=lambda m: sum(f[1] for f in MODELS[m]["files"].values()), default="")
+def _bytes(place):
+    return sum(f.stat().st_size for f in place.rglob("*") if f.is_file() and not f.is_symlink())
+
+
+def partial():
+    """Bytes of a download that was stopped: the next one goes on from there."""
+    place = user_dir() / ID
+    return 0 if (place / "ready").is_file() or not place.is_dir() else _bytes(place)
+
+
+def old_size():
+    """Bytes taken by the vision models that are no longer used."""
+    return sum(_bytes(user_dir() / name) for name in OLD if (user_dir() / name).is_dir())
 
 
 # ── install and remove ────────────────────────────────────────────────────
 
-def _arch():
-    arch = platform.machine().lower()
-    return {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
+def install(report=lambda pct, text: None, cancelled=lambda: False):
+    """Downloads the model into the user's folder, checks it and prepares it. A stopped download goes on
+    from where it was. InterruptedError when cancelled() becomes true, OSError when it fails."""
+    place = user_dir() / ID
+    place.mkdir(parents=True, exist_ok=True)
+    with open(user_dir() / ".lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise OSError("The vision model is already being installed by another window.") from None
+        before = 0
+        for part, (path, size, sha256) in FILES.items():
+            target, source = place / part, place / (part + ".part")
+            if not (target / "ready").is_file():
+                here = source.stat().st_size if source.exists() else 0
+                need, free = 2 * size - here + SPARE, shutil.disk_usage(place).free     # it is there twice for a moment
+                if free < need:
+                    raise OSError(f"Not enough space on the disk: {NAME} needs {need / 1e9:.1f} GB, "
+                                  f"{free / 1e9:.1f} GB are free.")
 
-
-def _download(source, target, progress, cancelled, on_response):
-    """One file to disk, checked. A connection that drops is taken up again where it stopped."""
-    import requests   # only needed here: the apps that just use a model do without it
-    url, size, sha256 = source
-    digest, done, failures = hashlib.sha256(), 0, 0
-    with open(target, "wb") as out:
-        while done < size:
-            before = done
-            try:
-                headers = {"Range": f"bytes={done}-"} if done else {}
-                with requests.get(url, stream=True, timeout=(10, 60), headers=headers) as r:
-                    if on_response:
-                        on_response(r)
-                    r.raise_for_status()
-                    if done and r.status_code != 206:      # no resume here: from the start
-                        out.seek(0)
-                        out.truncate()
-                        digest, done = hashlib.sha256(), 0
-                    for chunk in r.iter_content(1024 * 1024):
-                        if cancelled():
-                            raise InterruptedError("cancelled")
-                        out.write(chunk)
-                        digest.update(chunk)
-                        done += len(chunk)
-                        progress(done)
-                        if done > size:
-                            break
-            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError):
+                def tell(n, before=before):
+                    done = before + n
+                    report(int(done * 100 / SIZE), f"Downloading {NAME}: {done / 1e6:.0f} MB of {SIZE / 1e6:.0f} MB")
+                _download(_HOST + path, source, size, sha256, tell, cancelled)
                 if cancelled():
-                    raise InterruptedError("cancelled") from None
-                failures = 0 if done > before else failures + 1
-                if failures >= 4:
-                    raise
-                time.sleep(2)
-                continue
-            if done == before:
-                break
-    if done != size or digest.hexdigest() != sha256:
-        raise RuntimeError("The downloaded file is not the expected one (wrong checksum): "
-                           "nothing was installed. Try again later.")
+                    raise InterruptedError("cancelled")
+                report(int((before + size) * 100 / SIZE), f"Preparing {NAME}…")
+                target.mkdir(exist_ok=True)
+                (_keep_words if part == "words" else _split)(source, target)
+                (target / "ready").touch()
+                source.unlink()
+            before += size
+        (place / "ready").touch()
+    report(100, f"{NAME} is ready.")
 
 
-def _engine_current():
-    program = llama_server()
-    try:
-        return bool(program) and (program.parent / "version").read_text().strip() == LLAMA_VERSION
-    except OSError:
-        return False
+def remove():
+    """Deletes the user's copy of the model, also one not whole."""
+    shutil.rmtree(user_dir() / ID)
 
 
-def _put(tmp, target):
-    """tmp becomes target. The old folder goes away last: a program using its files keeps them."""
-    old = target.with_name(f".{target.name}.old")
-    shutil.rmtree(old, ignore_errors=True)
-    if target.exists():
-        target.rename(old)
-    tmp.rename(target)
-    shutil.rmtree(old, ignore_errors=True)
+def remove_old():
+    for name in OLD:
+        if (user_dir() / name).is_dir():
+            shutil.rmtree(user_dir() / name)
 
 
-def install(model, report=lambda pct, text: None, cancelled=lambda: False, on_response=None):
-    """Downloads a model, and its engine when it is not there yet, into the user's folder.
-    InterruptedError when cancelled() becomes true, RuntimeError (or a requests error) when it fails:
-    a half installed model is never left there."""
-    data, arch = MODELS[model], _arch()
-    name, llama = data["name"], uses_llama(model)
-    source = (LLAMA if llama else CACTUS).get(arch)
-    if not source:
-        raise RuntimeError(f"The vision models have no version for this processor ({arch}).")
-    if llama and _engine_current():
-        source = None
-    total = (source[1] if source else 0) + sum(f[1] for f in data["files"].values())
-    base = user_dir()
-    base.mkdir(parents=True, exist_ok=True)
-    free = shutil.disk_usage(base).free
-    if free < total + SPARE:
-        raise RuntimeError(f"Not enough space on the disk: {name} needs {(total + SPARE) / 1e9:.1f} GB, "
-                           f"{free / 1e9:.1f} GB are free.")
-    before = 0
+def _download(url, path, size, sha256, tell, cancelled):
+    """One file to disk, checked. A connection that drops is taken up again where it stopped."""
+    failures = 0
+    while (there := path.stat().st_size if path.exists() else 0) < size:
+        before = there
+        try:
+            ask = urllib.request.Request(url, headers={"Range": f"bytes={there}-"} if there else {})
+            with urllib.request.urlopen(ask, timeout=30) as answer, \
+                    open(path, "ab" if answer.status == 206 else "wb") as f:
+                there = f.tell()
+                while there <= size and (chunk := answer.read1(1 << 20)):
+                    if cancelled():
+                        raise InterruptedError("cancelled")
+                    f.write(chunk)
+                    there += len(chunk)
+                    tell(there)
+            why = None
+        except InterruptedError:
+            raise
+        except urllib.error.HTTPError as e:
+            raise OSError(f"The server of the model answered {e.code}: try again later.") from e
+        except OSError as e:
+            why = e
+        if there < size:
+            failures = 0 if there > before else failures + 1
+            if failures >= 4:
+                raise OSError("The download stopped: check the Internet connection. "
+                              "It will go on from where it was.") from why
+            if cancelled():
+                raise InterruptedError("cancelled")
+            time.sleep(2)
+    with open(path, "rb") as f:
+        good = there == size and hashlib.file_digest(f, "sha256").hexdigest() == sha256
+    if not good:
+        path.unlink()
+        raise OSError("The downloaded file is not the expected one (wrong checksum): nothing was installed. "
+                      "Try again later.")
 
-    def progress(done):
-        done += before
-        report(int(done * 100 / total), f"Downloading {name}: {done / 1e6:.0f} MB of {total / 1e6:.0f} MB")
 
-    report(None, f"Starting the download of {name}…")
-    tmp, engine = base / f".{model}.new", base / ".engine.new"
-    for folder in (tmp, engine):
-        shutil.rmtree(folder, ignore_errors=True)
-        folder.mkdir()
-    try:
-        if source:
-            archive = engine / "archive"
-            _download(source, archive, progress, cancelled, on_response)
-            before += source[1]
-            if llama:
-                with tarfile.open(archive) as tar:
-                    tar.extractall(engine, filter="data")
-                folder = engine / f"llama-{LLAMA_VERSION}"
-                # tried before gigabytes of weights are downloaded for it
-                check = subprocess.run([str(folder / "llama-server"), "--version"], capture_output=True,
-                                       text=True, timeout=60)
-                if check.returncode:
-                    raise RuntimeError("The engine of the vision models does not run on this system:\n"
-                                       + (check.stderr or check.stdout).strip()[-300:])
-                (folder / "version").write_text(LLAMA_VERSION + "\n")
-                _put(folder, base / "engine")
+# ── the files as the apps read them ───────────────────────────────────────
+
+def _number(b, i):
+    n = shift = 0
+    while True:
+        n |= (b[i] & 127) << shift
+        shift += 7
+        i += 1
+        if b[i - 1] < 128:
+            return n, i
+
+
+def _fields(b, i, end):
+    """(number, start, start of the value, end) of the fields of a protobuf message."""
+    while i < end:
+        start = i
+        key, i = _number(b, i)
+        kind, value = key & 7, i
+        if kind == 0:
+            i = _number(b, i)[1]
+        elif kind == 2:
+            n, value = _number(b, i)
+            i = value + n
+        else:
+            i += 8 if kind == 1 else 4
+        yield key >> 3, start, value, i
+
+
+def _field(number, data):
+    out, n = bytearray([number << 3 | 2]), len(data)
+    while n > 127:
+        out.append(n & 127 | 128)
+        n >>= 7
+    return bytes(out) + bytes([n]) + data
+
+
+def _split(source, folder):
+    """model.onnx -> graph.onnx and weights.bin. The system then reads from the disk only the weights a
+    search uses: the words of all languages are 800 MB, and would otherwise all be in the memory."""
+    with open(source, "rb") as f, open(folder / "weights.bin", "wb") as weights, \
+            mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as b:
+        def tensor(start, end):
+            out = b""
+            for number, a, value, z in _fields(b, start, end):
+                if number != 9:                 # raw_data
+                    out += b[a:z]
+                    continue
+                weights.write(bytes(-weights.tell() % 4096))
+                where = {"location": "weights.bin", "offset": weights.tell(), "length": z - value}
+                for n in range(value, z, 1 << 22):
+                    weights.write(b[n:min(z, n + (1 << 22))])
+                for key, text in where.items():         # external_data, then data_location = EXTERNAL
+                    out += _field(13, _field(1, key.encode()) + _field(2, str(text).encode()))
+                out += bytes([14 << 3, 1])
+            return out
+
+        model = []
+        for number, a, value, z in _fields(b, 0, len(b)):
+            if number == 7:                     # graph; its field 5: the weights
+                model.append(_field(7, b"".join(_field(5, tensor(v, e)) if n == 5 and e - v > 4096 else b[s:e]
+                                                for n, s, v, e in _fields(b, value, z))))
             else:
-                with zipfile.ZipFile(archive) as z:
-                    (tmp / CACTUS_LIB).write_bytes(z.read(f"cactus/{CACTUS_LIB}"))
-        for file, weights in data["files"].items():
-            _download(weights, tmp / file, progress, cancelled, on_response)
-            before += weights[1]
-        _put(tmp, base / model)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-        shutil.rmtree(engine, ignore_errors=True)
-        _drop_unused_engine()
-    report(100, f"{name} downloaded.")
-    return model
+                model.append(b[a:z])
+    (folder / "graph.onnx").write_bytes(b"".join(model))
 
 
-def _drop_unused_engine():
-    if not any(uses_llama(m) and removable(m) for m in MODELS):
-        shutil.rmtree(user_dir() / "engine", ignore_errors=True)
-
-
-def remove(model):
-    """Deletes the user's copy of a model, and the engine with the last model that needs it."""
-    if model in MODELS:
-        shutil.rmtree(user_dir() / model)
-        _drop_unused_engine()
+def _keep_words(source, folder):
+    """The pieces of words the model knows, in a file where they are found without reading them all."""
+    model = json.loads(source.read_text(encoding="utf-8"))["model"]
+    path = folder / "words.db"
+    path.unlink(missing_ok=True)
+    db = sqlite3.connect(path)
+    with db:
+        db.execute("CREATE TABLE pieces(piece TEXT PRIMARY KEY, id INTEGER) WITHOUT ROWID")
+        db.execute("CREATE TABLE pairs(a TEXT, b TEXT, rank INTEGER, PRIMARY KEY(a, b)) WITHOUT ROWID")
+        db.executemany("INSERT INTO pieces VALUES(?,?)", model["vocab"].items())
+        db.executemany("INSERT INTO pairs VALUES(?,?,?)", (
+            (*(m.split(" ") if isinstance(m, str) else m), n) for n, m in enumerate(model["merges"])))
+    db.close()

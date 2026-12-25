@@ -38,9 +38,9 @@ successiva.
     della libreria di Ollama (vedi *Nomi dei modelli* più sotto).
   - **Modelli secondari**: modelli in più, facoltativi: i modelli di embedding di SKAI Manager
     (ricerca per significato), con preselezionato quello della stessa fascia del modello di testo,
-    oppure nessuno; e il modello di visione che descrive le foto per la galleria
-    [sk_images](https://github.com/Endrx2008/sk_images): uno della famiglia Qwen 3.5 (2B, 4B, 9B), uno di
-    Gemma 4 (E2B, E4B, 12B), il piccolo Mirage, oppure nessuno.
+    oppure nessuno; e il modello di visione con cui la galleria
+    [sk_images](https://github.com/Endrx2008/sk_images) trova le foto per quello che mostrano: SigLIP 2
+    (1,5 GB, con i pacchetti ONNX Runtime e NumPy che gli servono), oppure nessuno.
   - **Riepilogo**, con il controllo dello spazio su disco, poi un'unica schermata di installazione con
     una barra di avanzamento per passo: Ollama (lo `install.sh` ufficiale, chiede la password di sudo,
     `OLLAMA_ORIGINS=*` perché browser e componenti aggiuntivi lo raggiungano), i modelli e le app SKAI:
@@ -63,10 +63,10 @@ successiva.
     embedding o qualsiasi modello della libreria di Ollama per nome (vedi *Nomi dei modelli* più sotto),
     e rimuove i modelli. Per ogni
     modello installato dice se è di chat o di embedding e quali app lo usano.
-    Ci sono anche i modelli di visione, per famiglia (Qwen 3.5, Gemma 4, Mirage); in **App** scegli quale usa un'app.
-  - **Acceso / Spento**: ferma o avvia il servizio locale `ollama.service` e, separatamente, il **motore di
-    visione**: un motore solo (llama.cpp) per tutti i modelli di visione Qwen e Gemma, scaricato con il primo.
-    Non dipende da Ollama, non apre porte di rete e gira solo mentre un'app ha foto da descrivere.
+    C'è anche il modello di visione (SigLIP 2): lo scaricano solo la procedura guidata e SKAI Manager, mai la galleria.
+    I modelli di visione di prima (Qwen 3.5, Gemma 4, Mirage), se ci sono, si tolgono con un pulsante.
+  - **Acceso / Spento**: ferma o avvia il servizio locale `ollama.service` e, separatamente, il **modello di
+    visione**, che non dipende da Ollama e gira solo mentre la galleria ha foto da guardare o cerca.
   - **PC remoto**: usa l'Ollama di un altro computer: `skai_remote.py`, avviato dal servizio utente
     `skai-remote.service`, ascolta su `127.0.0.1:11434` e passa ogni connessione a quel computer, così
     tutte le app continuano a funzionare senza modifiche. L'indirizzo è salvato in `~/.config/skai/remote.json`.
@@ -107,7 +107,7 @@ Internet serve per installare Ollama e scaricare i modelli; dopo, SKAI funziona 
 | `skai_manager.py` | SKAI Manager |
 | `skai_remote.py` | l'inoltro usato da PC remoto |
 | `skai_settings.py` | legge le scelte della scheda App e sceglie il modello; lo stesso file è copiato in ogni app SKAI in Python |
-| `skai_vision.py` | installa, toglie e trova i modelli di visione e il loro motore; lo stesso file è copiato in sk_images |
+| `skai_vision.py` | installa, toglie e trova il modello di visione (SigLIP 2) |
 | `SKAI_APPS.md` | cosa fa un'app per comparire nella scheda App e usare il modello scelto lì (in inglese) |
 | `skcommon.py` | temi (un solo tema per tutte le app SKAI, seguito subito) e riconoscimento del desktop, lo stesso file di [launcher](https://github.com/Endrx2008/launcher) |
 | `skorpion-skai-manager.desktop` | la voce di SKAI Manager nel launcher e nel menu (va in `~/.local/share/applications/`) |

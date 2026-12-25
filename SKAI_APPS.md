@@ -49,7 +49,7 @@ SKAI Manager writes `~/.config/skorpion-suite/settings.json` (`$XDG_CONFIG_HOME`
   "vision_enabled": true,
   "skai_apps": {
     "sk_notes": {"enabled": true, "chat_model": "", "embed_model": ""},
-    "sk_images": {"enabled": true, "vision_model": ""}
+    "sk_images": {"enabled": true}
   }
 }
 ```
@@ -111,24 +111,19 @@ Firefox ESR 140): a change made in SKAI Manager reaches the extension after a br
 A Thunderbird add-on with an experiment API can read `settings.json` directly from the
 experiment and does not need managed storage.
 
-## 5. The vision models
+## 5. The vision model
 
-The models that look at pictures (sk_images) are not Ollama models: they have their own engines and work with
-Ollama off or on another PC. Two keys of the settings file are for them:
+The model that looks at pictures (sk_images) is not an Ollama model and works with Ollama off or on another PC. It is
+SigLIP 2, which turns pictures and words into numbers that can be compared. Only the setup wizard and SKAI Manager
+download and remove it (`skai_vision.py`), with the system packages it runs with (ONNX Runtime and NumPy): **an app
+downloads nothing**. It looks for the model and, when it is not there, sends the user to SKAI Manager.
 
-| Key | Meaning |
+| Where | Meaning |
 |---|---|
-| `vision_enabled` | Switch of the vision engine (ON / OFF tab). Missing = on. When it is `false` the app closes the engine at once |
-| `skai_apps.<id>.vision_model` | `""` or missing = automatic (the biggest one installed), else an id such as `qwen3.5-4b` |
+| `vision_enabled` in the settings file | Switch of the vision model (ON / OFF tab). Missing = on. When it is `false` the app looks at no new pictures. `skai_enabled` and `enabled` count too |
+| `~/.local/share/skorpion-suite/vision/siglip2-b32-256/` | The model, or the same folder under `/usr/share/` from a package. It is whole only when it has the file `ready` |
 
-The switches `skai_enabled` and `enabled` count too. Python apps copy `skai_vision.py` as it is:
-`pick(chosen)` gives the id of the model to use (`""` = none installed) and `model_files(id)` its files:
-
-- **Qwen 3.5, Gemma 4**: `[llama-server, model.gguf, mmproj.gguf]`. The app starts `llama-server` (llama.cpp)
-  itself, on a socket file and not on a port, and stops it when there is nothing more to do;
-  `sk_images/vision.py` is the example to follow.
-- **Mirage**: `[libcactus.so, mirage.cact]`, a library called inside the app.
-
-SKAI Manager and the setup wizard install them in `~/.local/share/skorpion-suite/vision/<id>/`, the llama.cpp
-engine in `vision/engine/`; a package can ship them in `/usr/share/skorpion-suite/vision/`. A new model or a new
-version of the engine is one entry in `skai_vision.py`, with its URL at a fixed revision, size and SHA-256.
+In that folder `visual/` (pictures) and `textual/` (words) have `graph.onnx` and `weights.bin`, for ONNX Runtime;
+`words/words.db` has the pieces of words. `sk_images/sight.py` is the example to follow. Another model is another `ID` in
+`skai_vision.py`, with its files at a fixed revision, size and SHA-256: the numbers of two models can't be compared, so
+the app makes them again.

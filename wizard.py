@@ -110,24 +110,10 @@ def _embed_choices():
     return out
 
 
-def _vision_choices():
-    """SKAI Manager's vision models as cards (they are not Ollama models: skai_vision.py)."""
-    vision = skm.skai_vision
-    return [(model, d["name"], vision.size_text(model), d["badge"], d["desc"], d["hw"])
-            for family, *_ in vision.FAMILIES for model in vision.family_models(family)
-            for d in (vision.MODELS[model],)]
-
-
-def _vision_default(tier):
-    """The vision model for the tier of the text model: Mirage for light PCs, else a Qwen."""
-    qwen = skm.skai_vision.family_models("qwen")
-    model = "mirage" if tier is None or tier < 1 else qwen[min(tier, len(qwen)) - 1]
-    return next(i for i, c in enumerate(_vision_choices()) if c[0] == model)
-
-
 # Secondary models: extra models some SKAI features use. One section per kind (more kinds can be
 # added here as new entries). "step" is the kind of the install step (SetupWorker._do_<step>).
 # "none" is the text of the card that skips the kind.
+_VISION = skm.skai_vision          # not an Ollama model
 SECONDARY = [
     {
         "key": "embedding",
@@ -144,14 +130,13 @@ SECONDARY = [
         "key": "vision",
         "step": "vision",
         "title": "VISION  ·  WHAT IS IN YOUR PHOTOS",
-        "desc": ("Lets the gallery (sk_images) find your photos by what is in them, not only by their file "
-                 "names. It writes a short description into each photo, in the background, on this "
-                 "computer only. Three families, one model is enough: Qwen and Gemma write sentences, "
-                 "Mirage is tiny and the fastest, for PCs without a graphics card."),
+        "desc": ("Lets the gallery (sk_images) find your photos by what they show, not only by their file "
+                 "names, and propose albums. It works on this computer only, in the background, and needs "
+                 "no graphics card."),
         "none": ("No vision model",
-                 "Skip it: the gallery then searches by file name only. SKAI Manager can add one later."),
-        "choices": _vision_choices(),
-        "default": _vision_default,
+                 "Skip it: the gallery then searches by names and tags only. SKAI Manager can add one later."),
+        "choices": [(_VISION.ID, _VISION.NAME, _VISION.size_text(), _VISION.BADGE, _VISION.ABOUT, _VISION.HARDWARE)],
+        "default": lambda _tier: 0,
     },
 ]
 
@@ -1092,12 +1077,11 @@ class SetupWorker(QObject):
     def _do_secondary(self, job, tag):
         return self._pull(job, tag)
 
-    def _do_vision(self, job, model):
-        name = skm.skai_vision.MODELS[model]["name"]
-        if skm.skai_vision.model_files(model):
-            return f"{name} is already installed ✓"
-        skm.job_vision_install(job, model)
-        return f"{name} ready ✓"
+    def _do_vision(self, job, _model):
+        if _VISION.installed():
+            return f"{_VISION.NAME} is already installed ✓"
+        skm.job_vision_install(job, self.password)
+        return f"{_VISION.NAME} ready ✓"
 
     def _do_apps(self, job, _arg):
         """Group 'skai' (write SKAI_ Memory), the SKAI_ Memory host of SKAI for Firefox, and the
@@ -2317,7 +2301,7 @@ class SkaiSetupWindow(QMainWindow):
             need = OLLAMA_BYTES + (size_b or 0)
             for _t, sname, ssize, _step in self._secondary_tags():
                 lines.append(f"  •  secondary model  {sname}  ({ssize})")
-                need += _approx_bytes(ssize) or 0
+                need += (_approx_bytes(ssize) or 0) + (_VISION.EXTRA if _step == "vision" else 0)
             lines.append("  •  SKAI apps setup: SKAI_ Memory access, Firefox memory link, settings")
             if tier is not None:
                 lines += ["", "Recommended hardware for the text model:", f"  {MODELS[tier][5]}"]
