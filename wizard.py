@@ -7,8 +7,8 @@
 """SKAI setup wizard: runs once, at the first login, and installs what SKAI Manager installs
 (Colibrì, a text model, the secondary models, the SKAI apps setup) without asking the user to
 manage anything: it proposes the choices one step at a time, then installs everything with the
-same jobs as SKAI Manager (skai_manager.py, next to this file). When it is done it deletes itself
-and SKAI Manager takes over."""
+same jobs as SKAI Manager (skai_manager.py, next to this file). When it is done it leaves a mark
+(skai_manager.SETUP_DONE), does not open any more and SKAI Manager takes over."""
 
 import sys
 import os
@@ -32,7 +32,7 @@ from PySide6.QtGui import QColor, QPalette, QGuiApplication, QKeySequence, QShor
 
 # ─────────────────────────── COLORS ────────────────────────────
 # The Skorpion palettes and the theme file shared with the launcher live in skcommon.py, next to this file.
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from skcommon import PALETTES as _SK_PALETTES, load_theme, save_theme, watch_theme  # noqa: E402  pylint: disable=wrong-import-position
 # The models, texts and install jobs are SKAI Manager's: the wizard installs exactly what it installs.
 import skai_manager as skm  # noqa: E402  pylint: disable=wrong-import-position
@@ -2481,16 +2481,16 @@ class SkaiSetupWindow(QMainWindow):
         self.content.addStretch()
         QTimer.singleShot(1500, self._close_only)
 
-    # ── Close: deletes the wizard script, nothing else ──────────────────
+    # ── Close: the wizard is over, nothing else ──────────────────
     def _close_only(self):
-        """Closes the wizard and deletes the script."""
+        """Closes the wizard, which does not open at the next login."""
         log("Wizard closed")
         self._closing = True
         self._stop_prepare()
         for call, _relay in list(self._calls):
             call.wait(5000)
         remove_unused_engine()
-        self._delete_self()
+        mark_done()
         QApplication.quit()
 
     def closeEvent(self, event):
@@ -2508,16 +2508,6 @@ class SkaiSetupWindow(QMainWindow):
         else:
             log("Window closed by the window manager: asking “Don't install SKAI”")
             QTimer.singleShot(0, self._dont_install)
-
-    # ── Auto-delete of the script (+ svr_setup.py) ────────────────
-    def _delete_self(self):
-        """Deletes wizard.py, together with svr_setup.py if an older
-        release left it next to the wizard."""
-        _remove_svr_setup()
-        try:
-            os.remove(os.path.abspath(__file__))
-        except Exception:
-            pass
 
     def _busy(self) -> bool:
         return hasattr(self, '_thread') and self._thread.isRunning()
@@ -2558,13 +2548,6 @@ def is_live_session() -> bool:
     return getpass.getuser() == "user"
 
 
-def already_setup() -> bool:
-    """SKAI is already set up: this computer uses the AI of another PC, or has the engine with a text model."""
-    if skm.load_remote().get("connected"):
-        return True
-    return skm.engine_installed() and any(m.get("kind") == "chat" for m in engine.models().values())
-
-
 def remove_unused_engine():
     """Colibrì came only for its scan, then the user chose another PC or no AI: it leaves no files behind."""
     if engine.installed() and not engine.unit_file().exists() and not engine.models():
@@ -2574,25 +2557,13 @@ def remove_unused_engine():
             log(f"{ENGINE} not removed: {e}", "WARN")
 
 
-def _remove_svr_setup():
-    """Deletes svr_setup.py from wizard.py's folder, if present."""
+def mark_done():
+    """The wizard does not open any more for this user."""
     try:
-        server_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "svr_setup.py"
-        )
-        if os.path.isfile(server_path):
-            os.remove(server_path)
-    except Exception:
-        pass
-
-
-def _silent_self_delete():
-    """Deletes wizard.py, together with svr_setup.py if present."""
-    _remove_svr_setup()
-    try:
-        os.remove(os.path.abspath(__file__))
-    except Exception:
-        pass
+        skm.SETUP_DONE.parent.mkdir(parents=True, exist_ok=True)
+        skm.SETUP_DONE.touch()
+    except OSError as e:
+        log(f"Could not write {skm.SETUP_DONE}: {e}", "WARN")
 
 
 def main():
@@ -2600,15 +2571,18 @@ def main():
         time.sleep(4)
         sys.exit(0)
 
-    if already_setup():
-        _silent_self_delete()
+    if skm.setup_done():
+        if not skm.SETUP_DONE.exists():
+            mark_done()
         sys.exit(0)
+    if skm.HOME_WIZARD.exists() and skm.HERE != skm.HOME_WIZARD.parent:
+        sys.exit(0)            # the one in the home of an older Skorpion OS opens by itself
 
     if os.environ.get("SKAI_DETACHED") != "1":
         env = os.environ.copy()
         env["SKAI_DETACHED"] = "1"
         subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__)],
+            [sys.executable, os.path.realpath(__file__)],
             start_new_session=True,
             env=env,
             stdout=subprocess.DEVNULL,

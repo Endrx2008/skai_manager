@@ -125,11 +125,49 @@ class Manager(Base):
         self.assertIn("Another program is in the way", self.calls)      # asked before turning it off
 
 
+class SetupDone(unittest.TestCase):
+    """When SKAI Manager opens instead of the wizard."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.models = {}
+        for target, name, value in ((skm, "SETUP_DONE", self.home / "config" / "suite" / "wizard-done"),
+                                    (skm, "HOME_WIZARD", self.home / ".launcher" / "wizard.py"),
+                                    (skm, "load_remote", dict), (skm, "engine_installed", lambda: True),
+                                    (engine, "models", lambda: self.models)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_new_user(self):
+        self.assertFalse(skm.setup_done())
+        self.models["small"] = {"kind": "embedding"}
+        self.assertFalse(skm.setup_done())
+        self.models["right"] = {"kind": "chat"}
+        self.assertTrue(skm.setup_done())
+
+    def test_mark(self):
+        wizard.mark_done()
+        self.assertTrue(skm.SETUP_DONE.exists() and skm.setup_done())
+
+    def test_older_skorpion_os(self):
+        skm.HOME_WIZARD.parent.mkdir()
+        skm.HOME_WIZARD.touch()
+        self.assertFalse(skm.setup_done())
+        skm.HOME_WIZARD.unlink()                    # it deleted itself when it was over
+        self.assertTrue(skm.setup_done())
+
+    def test_remote(self):
+        with mock.patch.object(skm, "load_remote", lambda: {"connected": True}):
+            self.assertTrue(skm.setup_done())
+
+
 class Wizard(Base):
     def setUp(self):
         super().setUp()
-        for target in ("_delete_self", "showFullScreen"):
-            self.patch(mock.patch.object(wizard.SkaiSetupWindow, target, lambda _self: None))
+        self.patch(mock.patch.object(wizard.SkaiSetupWindow, "showFullScreen", lambda _self: None))
         self.patch(mock.patch.object(wizard, "internet_ok", lambda: True))
         self.patch(mock.patch.object(skm, "port_taken", lambda: False))
         self.patch(mock.patch.object(engine, "problem", lambda: ""))

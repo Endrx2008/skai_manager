@@ -6,12 +6,16 @@ the setup wizard that runs at first boot, and SKAI Manager for everything after 
 
 ## In Skorpion OS
 
-Already installed in `~/.launcher/`: nothing to download, and there is no release.
+Download `skai-manager_<version>_all.deb` from the [latest release](https://github.com/Endrx2008/skai_manager/releases/latest), then:
 
-The copy in an ISO is the version that was ready when the ISO was built, so this repository may
-already have newer updates: they reach Skorpion OS with its next version.
+```sh
+sudo apt install ./skai-manager_*_all.deb
+```
 
-- **SKAI setup wizard** (`wizard.py`, every edition): runs at first boot and installs, the first time
+In a Skorpion OS whose SKAI programs are still files in `~/.launcher/`, then run `skorpion-use-packages` once (without
+sudo): the shortcuts stay as they are and open the programs of the packages. The old files are kept in a copy.
+
+- **SKAI setup wizard** (`wizard.py`, every edition): runs at the first login of each user and installs, the first time
   and one choice per page, what SKAI Manager installs, with SKAI Manager's own steps and model lists:
   - **Internet check**: before the first page (and again before installing) a ping to `1.1.1.1`
     (Cloudflare; a connection to its port 443 when ping is filtered). With Internet the wizard goes on
@@ -44,10 +48,11 @@ already have newer updates: they reach Skorpion OS with its next version.
     Firefox, from the latest skaifox release) when Firefox is there.
   - **Log**: the gear in the header (or Ctrl + L) opens a panel with the live log of everything the
     wizard does: pages and choices, every command with its output, web requests, each install step.
-    It is also saved in `~/.local/state/skai/wizard.log`, which stays after the wizard is gone.
+    It is also saved in `~/.local/state/skai/wizard.log`, which stays after the wizard is over.
     Passwords (sudo and Wi-Fi) are never written: not in the panel, not in the file.
 
-  When the setup is over it deletes itself; until then SKAI Manager does nothing.
+  When the setup is over it does not open any more (`~/.config/skorpion-suite/wizard-done`); until then SKAI
+  Manager only offers to start it.
 - **SKAI Manager** (`skai_manager.py`, **Alt + F9**, every edition):
   - **Apps**: every Skorpion app that uses SKAI is listed here by itself (see [SKAI_APPS.md](SKAI_APPS.md)).
     Turn SKAI on or off for all apps at once or for one app, and choose the model of each app: the chat
@@ -66,7 +71,7 @@ already have newer updates: they reach Skorpion OS with its next version.
     On the other computer a switch in the same tab lets the PCs of the network use its AI (off at first; no
     password and no encryption: only on a network you trust).
   - **Setup**: everything the wizard installs can be installed, replaced or removed here, also after
-    the wizard deleted itself or when there was no Internet during it: Colibrì (install, reinstall
+    the wizard is over or when there was no Internet during it: Colibrì (install, reinstall
     or update, uninstall keeping or deleting the models), the embedding model, the vision model, the SKAI_ Memory
     access (group `skai`) and `skaifox-memory` (from the latest skaifox release, or from a package
     file without Internet: `.deb` on Debian, `.pkg.tar.zst` on Arch; it uses apt or pacman, whichever
@@ -118,12 +123,13 @@ The internet is needed to install Colibrì and to download models; after that SK
 | `skai_vision.py` | installs, removes and finds the vision model (SigLIP 2) |
 | `SKAI_APPS.md` | what an app does to appear in the Apps tab and use the model chosen there |
 | `skcommon.py` | themes (one theme for every SKAI app, followed live) and desktop detection, the same file as in [launcher](https://github.com/Endrx2008/launcher) |
-| `skorpion-skai-manager.desktop` | the launcher and menu entry of SKAI Manager (goes in `~/.local/share/applications/`) |
+| `skorpion-skai-manager.desktop` | the launcher and menu entry of SKAI Manager |
 
 ## Run by hand
 
 ```sh
-python3 ~/.launcher/skai_manager.py
+python3 skai_manager.py      # or wizard.py
+sh tools/build_deb.sh        # → dist/skai-manager_<version>_all.deb
 ```
 
 Needs Python 3, PySide6 and `requests`, all part of Skorpion OS.

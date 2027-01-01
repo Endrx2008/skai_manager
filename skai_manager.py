@@ -5,8 +5,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """SKAI Manager (Alt+F9): manages the local AI of Skorpion OS after the
-SKAI setup wizard is done (while ~/.launcher/wizard.py still exists it
-does nothing).
+SKAI setup wizard is done (until then it only offers to start it).
 
   Apps       every Skorpion app that uses the AI (found through its descriptor,
              see SKAI_APPS.md): turn SKAI on or off for all of them or for one,
@@ -23,7 +22,7 @@ does nothing).
   Setup      install, remove or replace what the setup wizard installs:
              Colibrì, the embedding and the vision model, the SKAI_ Memory access (group
              'skai') and the memory link of SKAI for Firefox (skaifox-memory).
-             So everything stays manageable after the wizard deleted itself,
+             So everything stays manageable after the wizard,
              also when there was no Internet during the wizard.
 
 By default (Automatic) an app uses the installed chat model with the MOST
@@ -201,7 +200,7 @@ APP_ID = "skorpion-skai-manager"
 WINDOW_TITLE = "SKAI Manager"
 INSTANCE_NAME = f"skorpion-skai-manager-{os.getuid()}"
 
-WIZARD = HERE / "wizard.py"            # deletes itself when the SKAI setup is over
+WIZARD = HERE / "wizard.py"
 REMOTE_SCRIPT = HERE / "skai_remote.py"
 
 ENGINE_PORT = skai_engine.PORT
@@ -213,6 +212,8 @@ CONFIG_HOME = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or pathlib.Path.hom
 REMOTE_FILE = CONFIG_HOME / "skai" / "remote.json"
 USER_UNIT_FILE = CONFIG_HOME / "systemd" / "user" / REMOTE_UNIT
 SUITE_SETTINGS_FILE = CONFIG_HOME / "skorpion-suite" / "settings.json"  # the choices of the apps
+SETUP_DONE = CONFIG_HOME / "skorpion-suite" / "wizard-done"             # the wizard is over, for this user
+HOME_WIZARD = pathlib.Path.home() / ".launcher" / "wizard.py"           # older Skorpion OS: it deleted itself when over
 # when Colibrì's scan has no advice
 NO_ADVICE = "No model of the catalog runs on this computer: look for a small one by name, or use another PC."
 
@@ -660,6 +661,16 @@ def engine_up() -> bool:
         return requests.get(f"{LOCAL_URL}/api/version", timeout=2).json().get("engine") == "skai"
     except Exception:
         return False
+
+
+def setup_done() -> bool:
+    """Whether the setup wizard is over for this user: it says so itself, or SKAI is already set up (the AI of
+    another PC, or the engine with a text model), or it was the one of an older Skorpion OS."""
+    if SETUP_DONE.exists() or load_remote().get("connected"):
+        return True
+    if engine_installed() and any(m.get("kind") == "chat" for m in skai_engine.models().values()):
+        return True
+    return HERE != HOME_WIZARD.parent and HOME_WIZARD.parent.is_dir() and not HOME_WIZARD.exists()
 
 
 def port_taken() -> bool:
@@ -1824,7 +1835,7 @@ class SkaiManager(QtWidgets.QWidget):
         lay.setSpacing(10)
         lay.addWidget(label("WHAT THE SKAI SETUP WIZARD INSTALLS", "section"))
         lay.addWidget(note(
-            "The setup wizard runs once, at the first login, and then deletes itself. Everything it "
+            "The setup wizard runs once, at the first login. Everything it "
             "installs can be installed, replaced or removed here at any time: also when you skipped "
             "the wizard or had no Internet connection then. Installing and replacing need Internet; "
             "removing does not."))
@@ -3061,13 +3072,19 @@ class NotYet(QtWidgets.QWidget):
             "The SKAI setup is not finished yet.\n\n"
             "SKAI Manager becomes available once the SKAI setup wizard has run "
             "(it opens by itself at login). Complete it, or choose “Don't install SKAI”, "
-            "then press Alt+F9 again.", "muted", wrap=True))
+            "then open SKAI Manager again.", "muted", wrap=True))
         row = QtWidgets.QHBoxLayout()
         row.addStretch()
-        row.addWidget(button("Close", "primary", self.close))
+        row.addWidget(button("Close", "secondary", self.close))
+        row.addWidget(button("Start the setup", "primary", self.start_wizard))
         lay.addLayout(row)
         self.setFixedWidth(560)
         self.setMinimumHeight(300)
+
+    def start_wizard(self):
+        subprocess.Popen([sys.executable, str(WIZARD)], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.close()
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
@@ -3113,9 +3130,10 @@ def main():
     LOG.open_file()
     install_log_hooks()
     log(f"SKAI Manager started (user {getpass.getuser()}, Python {sys.version.split()[0]})")
-    if WIZARD.exists():
+    done = setup_done()
+    if not done:
         log("The setup wizard has not finished yet: only the “not yet” window")
-    window = NotYet() if WIZARD.exists() else SkaiManager()
+    window = SkaiManager() if done else NotYet()
     server = listen_for_toggle(window)  # noqa: F841 (kept alive)
     skcommon.prepare_window(window)
     skcommon.center_window(window)

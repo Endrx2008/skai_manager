@@ -1,0 +1,33 @@
+#!/bin/sh
+# Copyright (C) 2026 Enrico Miot (EndrX)
+# Licensed under GNU GPL v3 or later — see the LICENSE file or <https://www.gnu.org/licenses/>
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# For who installed Skorpion OS when its apps were files in ~/.launcher: the shortcuts keep their place, but open
+# the programs of the packages, which apt updates. Run it once, as yourself. The old files are kept in a copy.
+set -eu
+[ "$(id -u)" != 0 ] || { echo "Run it as yourself, without sudo." >&2; exit 1; }
+OLD="$HOME/.launcher"
+MANAGER=/usr/share/skorpion/skai-manager
+LAUNCHER=/usr/share/skorpion/launcher
+[ -d "$OLD" ] || { echo "There is no $OLD: nothing to do."; exit 0; }
+COPY="${XDG_DATA_HOME:-$HOME/.local/share}/skorpion/launcher-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$(dirname "$COPY")"
+cp -a "$OLD" "$COPY"
+
+use() {     # use <file in ~/.launcher> <file of the package>
+    [ -f "$2" ] || return 0
+    mkdir -p "$(dirname "$OLD/$1")"
+    ln -sfn "$2" "$OLD/$1"
+    echo "$OLD/$1 -> $2"
+}
+use skai_manager.py "$MANAGER/skai_manager.py"
+rm -f "$OLD/wizard.py"      # the one of the package opens by itself when it is needed
+if [ -d "$LAUNCHER" ]; then
+    use launcher.py "$LAUNCHER/launcher.py"
+    use multicalculator_ui.py "$LAUNCHER/multicalculator_ui.py"
+    use guide/visualizer.py "$LAUNCHER/guide/visualizer.py"
+fi
+MENU="${XDG_DATA_HOME:-$HOME/.local/share}/applications/skorpion-skai-manager.desktop"
+[ ! -f "$MENU" ] || mv "$MENU" "$COPY/"
+echo "Done. The old files are in $COPY"

@@ -6,13 +6,17 @@ la procedura guidata che parte al primo avvio e SKAI Manager per tutto il resto.
 
 ## In Skorpion OS
 
-È già installato in `~/.launcher/`: non c'è nulla da scaricare e non esiste una release.
+Scarica `skai-manager_<versione>_all.deb` dall'[ultima release](https://github.com/Endrx2008/skai_manager/releases/latest), poi:
 
-La copia in una ISO è la versione pronta nel momento in cui è stata creata, quindi in questo
-repository possono esserci già aggiornamenti più recenti: arrivano in Skorpion OS con la versione
-successiva.
+```sh
+sudo apt install ./skai-manager_*_all.deb
+```
 
-- **Procedura guidata di SKAI** (`wizard.py`, tutte le edizioni): parte al primo avvio e installa, la
+In uno Skorpion OS che ha ancora i programmi di SKAI come file in `~/.launcher/`, esegui poi una volta
+`skorpion-use-packages` (senza sudo): le scorciatoie restano come sono e aprono i programmi dei pacchetti. Dei file
+vecchi resta una copia.
+
+- **Procedura guidata di SKAI** (`wizard.py`, tutte le edizioni): parte al primo accesso di ogni utente e installa, la
   prima volta e una scelta per pagina, quello che installa SKAI Manager, con gli stessi passi e gli stessi
   elenchi di modelli di SKAI Manager:
   - **Controllo di Internet**: prima della prima pagina (e di nuovo prima di installare) un ping a
@@ -49,10 +53,11 @@ successiva.
   - **Log**: l'ingranaggio in alto (o Ctrl + L) apre un pannello con il log in tempo reale di tutto
     quello che fa la procedura: pagine e scelte, ogni comando con il suo output, le richieste web, ogni
     passo dell'installazione. È salvato anche in `~/.local/state/skai/wizard.log`, che resta dopo che la
-    procedura si è cancellata. Le password (sudo e Wi-Fi) non vengono mai scritte: né nel pannello né
+    procedura è finita. Le password (sudo e Wi-Fi) non vengono mai scritte: né nel pannello né
     nel file.
 
-  Finita la configurazione si cancella da sola; fino ad allora SKAI Manager non fa nulla.
+  Finita la configurazione non si apre più (`~/.config/skorpion-suite/wizard-done`); fino ad allora SKAI Manager
+  propone solo di avviarla.
 - **SKAI Manager** (`skai_manager.py`, **Alt + F9**, tutte le edizioni):
   - **App**: ogni app Skorpion che usa SKAI compare qui da sola (vedi [SKAI_APPS.md](SKAI_APPS.md), in
     inglese). Accendi o spegni SKAI per tutte le app insieme o per una sola, e scegli il modello di ogni
@@ -71,7 +76,7 @@ successiva.
     Sull'altro computer un interruttore nella stessa scheda permette ai PC della rete di usare la sua IA (all'inizio
     è spento; niente password né cifratura: solo su una rete di cui ti fidi).
   - **Setup**: tutto ciò che installa la procedura guidata si può installare, sostituire o rimuovere
-    qui, anche dopo che la procedura si è cancellata o se durante la procedura non c'era Internet: Colibrì
+    qui, anche dopo che la procedura è finita o se durante la procedura non c'era Internet: Colibrì
     (installa, reinstalla o aggiorna, disinstalla tenendo o cancellando i modelli), i modelli
     di embedding e di visione, l'accesso a SKAI_ Memory (gruppo `skai`) e `skaifox-memory` (dall'ultima release di
     skaifox, oppure da un file del pacchetto senza Internet: `.deb` su Debian, `.pkg.tar.zst` su Arch;
@@ -124,12 +129,13 @@ Internet serve per installare Colibrì e scaricare i modelli; dopo, SKAI funzion
 | `skai_vision.py` | installa, toglie e trova il modello di visione (SigLIP 2) |
 | `SKAI_APPS.md` | cosa fa un'app per comparire nella scheda App e usare il modello scelto lì (in inglese) |
 | `skcommon.py` | temi (un solo tema per tutte le app SKAI, seguito subito) e riconoscimento del desktop, lo stesso file di [launcher](https://github.com/Endrx2008/launcher) |
-| `skorpion-skai-manager.desktop` | la voce di SKAI Manager nel launcher e nel menu (va in `~/.local/share/applications/`) |
+| `skorpion-skai-manager.desktop` | la voce di SKAI Manager nel launcher e nel menu |
 
 ## Avvio a mano
 
 ```sh
-python3 ~/.launcher/skai_manager.py
+python3 skai_manager.py      # oppure wizard.py
+sh tools/build_deb.sh        # → dist/skai-manager_<versione>_all.deb
 ```
 
 Servono Python 3, PySide6 e `requests`, già presenti in Skorpion OS.

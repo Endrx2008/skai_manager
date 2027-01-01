@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SKAI setup wizard
+Name[it]=Procedura guidata di SKAI
+Comment=Sets up the local AI of Skorpion OS at the first login
+Exec=skai-setup-wizard
+Icon=preferences-system
+Terminal=false
+NoDisplay=true
