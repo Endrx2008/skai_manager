@@ -164,6 +164,41 @@ class SetupDone(unittest.TestCase):
             self.assertTrue(skm.setup_done())
 
 
+class MemoryOfFirefox(unittest.TestCase):
+    """Where skaifox-memory comes from."""
+
+    def install(self, system, found="skaifox-memory | 1.9.0 | repository", path=None):
+        commands = []
+
+        def stream(_job, argv, _password):
+            commands.append(" ".join(a for a in argv if a not in ("sudo", "env", "DEBIAN_FRONTEND=noninteractive")))
+            return 0, ""
+        with mock.patch.object(skm, "package_system", lambda: system), mock.patch.object(skm, "run_stream", stream), \
+                mock.patch.object(skm, "run", lambda argv, timeout=0: (0, found)), \
+                mock.patch.object(skm.requests, "get", side_effect=OSError("GitHub asked")):
+            skm.job_skaifox_install(mock.Mock(cancelled=False), "secret", path)
+        return commands
+
+    def test_debian(self):
+        self.assertEqual(self.install("apt"), ["apt-get update", "apt-get install -y --reinstall skaifox-memory"])
+
+    def test_debian_without_the_repository(self):
+        with self.assertRaisesRegex(RuntimeError, "repository of Skorpion OS"):
+            self.install("apt", found="")
+
+    def test_arch(self):
+        with self.assertRaisesRegex(RuntimeError, "GitHub asked"):
+            self.install("pacman")
+
+    def test_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "skaifox-memory_1.9.0_all.deb"
+            path.touch()
+            commands = self.install("apt", path=str(path))
+        self.assertEqual(len(commands), 1)
+        self.assertRegex(commands[0], r"^apt-get install -y --reinstall /tmp/skaifox-memory-\S+\.deb$")
+
+
 class Wizard(Base):
     def setUp(self):
         super().setUp()

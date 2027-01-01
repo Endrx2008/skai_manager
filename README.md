@@ -45,7 +45,7 @@ sudo): the shortcuts stay as they are and open the programs of the packages. The
   - **Summary**, with the disk space check, then one install screen with a progress bar per step:
     Colibrì's service, the models, and the SKAI apps: the user joins the group `skai` (sudo password; the
     apps can write SKAI_ Memory from the next login), `skaifox-memory` (the memory host of SKAI for
-    Firefox, from the latest skaifox release) when Firefox is there.
+    Firefox, from the apt repository of Skorpion OS) when Firefox is there.
   - **Log**: the gear in the header (or Ctrl + L) opens a panel with the live log of everything the
     wizard does: pages and choices, every command with its output, web requests, each install step.
     It is also saved in `~/.local/state/skai/wizard.log`, which stays after the wizard is over.
@@ -73,7 +73,7 @@ sudo): the shortcuts stay as they are and open the programs of the packages. The
   - **Setup**: everything the wizard installs can be installed, replaced or removed here, also after
     the wizard is over or when there was no Internet during it: Colibrì (install, reinstall
     or update, uninstall keeping or deleting the models), the embedding model, the vision model, the SKAI_ Memory
-    access (group `skai`) and `skaifox-memory` (from the latest skaifox release, or from a package
+    access (group `skai`) and `skaifox-memory` (from the apt repository of Skorpion OS, on Arch from the latest skaifox release, or from a package
     file without Internet: `.deb` on Debian, `.pkg.tar.zst` on Arch; it uses apt or pacman, whichever
     the system has). When Colibrì is missing SKAI Manager opens on this tab.
   - It is also in the launcher (and in the Cinnamon menu): `skorpion-skai-manager.desktop`, installed in

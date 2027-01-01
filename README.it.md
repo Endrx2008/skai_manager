@@ -48,7 +48,7 @@ vecchi resta una copia.
   - **Riepilogo**, con il controllo dello spazio su disco, poi un'unica schermata di installazione con
     una barra di avanzamento per passo: il servizio di Colibrì, i modelli e le app SKAI: l'utente entra nel
     gruppo `skai` (password di sudo; le app possono scrivere in SKAI_ Memory dal login successivo),
-    `skaifox-memory` (l'host della memoria di SKAI per Firefox, dall'ultima release di skaifox) se c'è
+    `skaifox-memory` (l'host della memoria di SKAI per Firefox, dal repository apt di Skorpion OS) se c'è
     Firefox.
   - **Log**: l'ingranaggio in alto (o Ctrl + L) apre un pannello con il log in tempo reale di tutto
     quello che fa la procedura: pagine e scelte, ogni comando con il suo output, le richieste web, ogni
@@ -78,8 +78,8 @@ vecchi resta una copia.
   - **Setup**: tutto ciò che installa la procedura guidata si può installare, sostituire o rimuovere
     qui, anche dopo che la procedura è finita o se durante la procedura non c'era Internet: Colibrì
     (installa, reinstalla o aggiorna, disinstalla tenendo o cancellando i modelli), i modelli
-    di embedding e di visione, l'accesso a SKAI_ Memory (gruppo `skai`) e `skaifox-memory` (dall'ultima release di
-    skaifox, oppure da un file del pacchetto senza Internet: `.deb` su Debian, `.pkg.tar.zst` su Arch;
+    di embedding e di visione, l'accesso a SKAI_ Memory (gruppo `skai`) e `skaifox-memory` (dal repository apt di Skorpion OS, su Arch
+    dall'ultima release di skaifox, oppure da un file del pacchetto senza Internet: `.deb` su Debian, `.pkg.tar.zst` su Arch;
     usa apt o pacman, quello che c'è nel sistema). Se Colibrì manca, SKAI Manager si apre su questa scheda.
   - È anche nel launcher (e nel menu di Cinnamon): `skorpion-skai-manager.desktop`, installato in
     `~/.local/share/applications/`.

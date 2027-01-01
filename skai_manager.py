@@ -219,8 +219,10 @@ NO_ADVICE = "No model of the catalog runs on this computer: look for a small one
 
 SKAI_GROUP = "skai"                 # created by sk_notes; its members' apps may write SKAI_ Memory
 SKAIFOX_PACKAGE = "skaifox-memory"  # SKAI_ Memory host of SKAI for Firefox
+APT_REPOSITORY = "https://endrx2008.gitlab.io/skorpion-repo"   # of Skorpion OS: Debian editions
 SKAIFOX_RELEASE_API = "https://api.github.com/repos/Endrx2008/skaifox/releases/latest"
-# skaifox-memory in the skaifox release: one package per package system
+# file names of skaifox-memory: one package per package system. Arch has no Skorpion OS repository yet,
+# so there it comes from the skaifox release
 SKAIFOX_ASSETS = {
     "apt": re.compile(r"skaifox-memory_[\w.~+-]+_all\.deb"),                   # Debian: Cinnamon, Lite
     "pacman": re.compile(r"skaifox-memory-[\w.~+-]+-any\.pkg\.tar\.(?:zst|xz)"),  # Arch: Mantis
@@ -993,15 +995,33 @@ def _package_suffix(name):
     return ""
 
 
+def _skaifox_from_repository(job, password):
+    """skaifox-memory from the apt repository of Skorpion OS, so that the updates of the system update it too."""
+    apt = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get"]
+    job.report(None, "Reading the list of packages…")
+    run_stream(job, [*apt, "update"], password)       # a new system has no list of packages yet
+    if not run(["apt-cache", "madison", SKAIFOX_PACKAGE], timeout=30)[1].strip():
+        raise RuntimeError(f"apt does not find {SKAIFOX_PACKAGE}: check the Internet connection, and that this "
+                           "computer has the repository of Skorpion OS.\n\n"
+                           f"How to add it: {APT_REPOSITORY}\nOr install the package from a file.")
+    job.report(None, "Installing skaifox-memory…")
+    rc, out = run_stream(job, [*apt, "install", "-y", "--reinstall", SKAIFOX_PACKAGE], password)
+    if rc != 0:
+        raise RuntimeError(f"apt-get install failed (exit {rc}):\n{out}")
+
+
 def job_skaifox_install(job, password, pkg_path=None):
-    """Installs (or replaces) skaifox-memory with this system's package manager: from the latest
-    skaifox release, or from a package file chosen by the user (no Internet needed)."""
+    """Installs (or replaces) skaifox-memory with this system's package manager: from the apt repository
+    of Skorpion OS (on Arch from the latest skaifox release), or from a package file chosen by the user (no
+    Internet needed)."""
     system = package_system()
     if not system:
         raise RuntimeError("This system has neither apt nor pacman, so SKAI Manager can't install "
                            "skaifox-memory. From the skaifox repository: sudo sh native/install.sh")
+    if system == "apt" and not pkg_path:
+        _skaifox_from_repository(job, password)
+        return True
     pattern = SKAIFOX_ASSETS[system]
-    kind = "a .deb package" if system == "apt" else "an Arch package (.pkg.tar.zst)"
     tmp = None
     try:
         if not pkg_path:
@@ -1013,7 +1033,7 @@ def job_skaifox_install(job, password, pkg_path=None):
                 asset = next(a for a in r.json().get("assets", [])
                              if pattern.fullmatch(a.get("name", "")))
             except StopIteration:
-                raise RuntimeError(f"The latest skaifox release has no skaifox-memory as {kind}.")
+                raise RuntimeError("The latest skaifox release has no skaifox-memory as an Arch package (.pkg.tar.zst).")
             except Exception as e:
                 raise RuntimeError("Could not read the skaifox release: check the Internet "
                                    f"connection, or install from a file.\n\n{e}")
@@ -1890,13 +1910,14 @@ class SkaiManager(QtWidgets.QWidget):
         self.row_fox = self._setup_row(
             lay, "Memory link of SKAI for Firefox  ·  skaifox-memory",
             "A small helper program that lets the SKAI extension of Firefox read and write SKAI_ "
-            "Memory. Install and Replace take the newest one from the skaifox release on GitHub; "
+            "Memory. Install and Replace take the newest one from the repository of Skorpion OS (on Arch from "
+            "the skaifox release on GitHub); "
             "From a file installs a skaifox-memory package you already have, .deb on Debian or "
             ".pkg.tar.zst on Arch (no Internet). "
             "Restart Firefox afterwards.")
         self.btn_fox_install = self._setup_button(
             self.row_fox, "INSTALL", "primary", lambda: self.install_skaifox(False),
-            "Download skaifox-memory from the latest skaifox release and install it")
+            "Download the newest skaifox-memory and install it")
         self.btn_fox_file = self._setup_button(
             self.row_fox, "FROM A FILE…", "secondary", lambda: self.install_skaifox(True),
             "Install a skaifox-memory package file from this computer")
