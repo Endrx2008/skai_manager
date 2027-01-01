@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """SKAI setup wizard: runs once, at the first login, and installs what SKAI Manager installs
-(Ollama, a text model, the secondary models, the SKAI apps setup) without asking the user to
+(Colibrì, a text model, the secondary models, the SKAI apps setup) without asking the user to
 manage anything: it proposes the choices one step at a time, then installs everything with the
 same jobs as SKAI Manager (skai_manager.py, next to this file). When it is done it deletes itself
 and SKAI Manager takes over."""
@@ -24,7 +24,7 @@ import traceback
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QProgressBar, QFrame, QLineEdit, QDialogButtonBox,
-    QScrollArea, QSizePolicy, QPlainTextEdit, QCheckBox
+    QScrollArea, QSizePolicy, QPlainTextEdit, QCheckBox, QGridLayout
 )
 from PySide6.QtCore import Qt, Signal, Slot, QObject, QThread, QEventLoop, QTimer, QEvent
 from PySide6.QtGui import QColor, QPalette, QGuiApplication, QKeySequence, QShortcut
@@ -62,26 +62,19 @@ STYLESHEET = ""
 
 
 # ─────────────────────────── MODELS ────────────────────────────
-# Text models: SKAI Manager's Qwen 2.5 family, (ollama_tag, display_name, size, badge, description, hw)
-# SKAI's default models, the same cards as SKAI Manager (bigger ones can be chosen by name)
-MODELS = skm.MODELS
-BADGE_IDS = skm.BADGE_IDS          # one colour per tier: LIGHT, BALANCED, RECOMMENDED, ADVANCED, MAXIMUM
-
-# the card selected at first: RECOMMENDED (14B)
-_DEFAULT_MODEL_IDX = next((i for i, m in enumerate(MODELS) if m[3] == "RECOMMENDED"), 0)
-
-# Two more choices on the text model page: the Ollama of another PC (first card of the list) and a
-# model of the Ollama library found by name (the field under the cards).
-REMOTE_IDX = len(MODELS)
-CUSTOM_IDX = len(MODELS) + 1
+# The text models are the ones Colibrì's scan chooses for this computer (skai_engine.cards), the same cards as
+# SKAI Manager. Two more choices on that page: the AI of another PC (first card) and a model of Hugging Face
+# found by name (the field under the cards).
+engine = skm.skai_engine
+ENGINE = engine.NAME
+REMOTE, CUSTOM = "*remote", "*custom"       # no model has such a name
 REMOTE_CARD = (
-    None,
-    "Ollama of another PC",
+    "AI of another PC",
     "no download",
     "REMOTE",
-    "Do not install Ollama or a model on this computer: SKAI uses the Ollama of another computer "
-    "on your network, and the models downloaded there. Good for a light laptop next to a powerful PC.",
-    "Needs: Ollama on the other PC, listening on the network (OLLAMA_HOST=0.0.0.0)",
+    "Do not install a model on this computer: SKAI uses the AI of another computer on your network, and the "
+    "models downloaded there. Good for a light laptop next to a powerful PC.",
+    "Needs: the other PC with SKAI, sharing its AI (SKAI Manager → REMOTE PC)",
 )
 
 # What the wizard adds to SKAI Manager's short text of each embedding model: which PC it is for.
@@ -95,8 +88,7 @@ _EMBED_FOR = {
 
 
 def _embed_choices():
-    """SKAI Manager's embedding models as cards: (tag, name, size, badge, desc, hint).
-    They are in the same order as the text models, so each one has the badge of its tier."""
+    """SKAI Manager's embedding models as cards: (tag, name, size, badge, desc, hint)."""
     out = []
     for i, (tag, text) in enumerate(skm.EMBED_MODELS):
         parts = [p.strip() for p in text.split("·")]
@@ -105,26 +97,25 @@ def _embed_choices():
         what = parts[3] if len(parts) > 3 else ""
         desc = (what[:1].upper() + what[1:] + ". " if what else "") + _EMBED_FOR.get(tag, "")
         badge = skm.TIERS[i] if i < len(skm.TIERS) else ""
-        out.append((tag, name, size, badge, desc.strip(), f"Goes with the {badge} text model"
-                    if i < len(MODELS) else "For a powerful PC"))
+        out.append((tag, name, size, badge, desc.strip(), ""))
     return out
 
 
 # Secondary models: extra models some SKAI features use. One section per kind (more kinds can be
 # added here as new entries). "step" is the kind of the install step (SetupWorker._do_<step>).
 # "none" is the text of the card that skips the kind.
-_VISION = skm.skai_vision          # not an Ollama model
+_VISION = skm.skai_vision          # it does not run in the engine
 SECONDARY = [
     {
         "key": "embedding",
         "step": "secondary",
         "title": "EMBEDDING  ·  SEARCH BY MEANING",
         "desc": ("Lets SKAI search your notes by meaning, not only by their words (sk_notes: \"meeting\" "
-                 "also finds \"appointment\"). It can't chat. Take the one of the same tier as your "
-                 "text model; it is preselected."),
+                 "also finds \"appointment\"). It can't chat. The one that suits most computers is preselected."),
         "none": ("No embedding model",
                  "Skip it: sk_notes then searches by words only. SKAI Manager can add one later."),
         "choices": _embed_choices(),
+        "default": [tag for tag, _text in skm.EMBED_MODELS].index("embeddinggemma"),
     },
     {
         "key": "vision",
@@ -136,7 +127,7 @@ SECONDARY = [
         "none": ("No vision model",
                  "Skip it: the gallery then searches by names and tags only. SKAI Manager can add one later."),
         "choices": [(_VISION.ID, _VISION.NAME, _VISION.size_text(), _VISION.BADGE, _VISION.ABOUT, _VISION.HARDWARE)],
-        "default": lambda _tier: 0,
+        "default": 0,
     },
 ]
 
@@ -430,10 +421,7 @@ def _approx_bytes(text):
     m = re.search(r"([\d.]+)\s*([KMGT]?)B", text or "")
     if not m:
         return None
-    return float(m.group(1)) * 1024 ** "_KMGT".index(m.group(2) or "_")
-
-
-OLLAMA_BYTES = 2 * 1024 ** 3      # what Ollama's install script puts on disk, about
+    return float(m.group(1)) * 1000 ** "_KMGT".index(m.group(2) or "_")
 
 
 # ─────────────────────────── NETWORK ────────────────────────────
@@ -770,7 +758,7 @@ class _OverlayBase(QWidget):
 class PasswordOverlay(_OverlayBase):
     """Overlay panel that asks the user for the sudo password."""
 
-    def __init__(self, parent, reason="Root permissions are required to install Ollama."):
+    def __init__(self, parent, reason="Root permissions are required to set up SKAI."):
         super().__init__(parent, panel_width=420)
 
         # icon + title
@@ -920,7 +908,7 @@ class NoAiOverlay(_OverlayBase):
         text = QLabel(text or
             "Skorpion OS works without AI too: the SKAI features of the apps simply stay off.\n\n"
             "You can install everything later with SKAI Manager, the same things this wizard "
-            "installs (Ollama, the models, the SKAI apps setup). SKAI Manager is an application: "
+            "installs (the AI engine, the models, the SKAI apps setup). SKAI Manager is an application: "
             "open it from the launcher, from the guide, or with Alt+F9.\n\n"
             "With OK this wizard closes and will not start again; Cancel (or Esc) goes back.")
         text.setWordWrap(True)
@@ -951,6 +939,7 @@ class _Call(QThread):
     the job as their first argument (report() and cancelled are what they use of it)."""
     done = Signal(object)
     failed = Signal(str)
+    progress = Signal(object, str)      # percent (None = unknown), text
 
     cancelled = False
     response = None
@@ -960,7 +949,7 @@ class _Call(QThread):
         self.fn, self.args = fn, args
 
     def report(self, pct, text):
-        pass
+        self.progress.emit(pct, text)
 
     def run(self):
         try:
@@ -1013,14 +1002,14 @@ class _StepJob:
 class SetupWorker(QObject):
     """Installs the plan chosen in the wizard, one step after the other, with SKAI Manager's jobs.
 
-    plan: [(kind, arg)] with kind 'ollama', 'remote' (arg (host, port)), 'model' (arg tag),
-    'secondary' (arg tag), 'vision' (arg model) or 'apps'. 'ollama', 'remote' and 'model' stop the setup when they
+    plan: [(kind, arg)] with kind 'engine', 'remote' (arg (host, port)), 'model' (arg tag),
+    'secondary' (arg tag), 'vision' (arg model) or 'apps'. 'engine', 'remote' and 'model' stop the setup when they
     fail; the others only leave a note on the last page."""
     progress = Signal(int, object, str)     # step, percent (None = unknown), text
     step_done = Signal(int, bool, str)      # step, ok, text for its bar
     finished = Signal(bool, str)            # ok, error message
 
-    FATAL = ("ollama", "remote", "model")
+    FATAL = ("engine", "remote", "model")
 
     def __init__(self, password, plan):
         super().__init__()
@@ -1050,25 +1039,18 @@ class SetupWorker(QObject):
         self.finished.emit(True, "")
 
     # ── the steps ──
-    def _do_ollama(self, job, _arg):
-        if skm.ollama_installed() and os.path.exists(skm.OLLAMA_DROPIN):
-            job.report(None, "Ollama is already installed: starting it…")   # e.g. a second run
-            if not skm.api_up():
-                skm.job_service(job, True, self.password)
-            return "Ollama ready ✓"
-        skm.job_install_ollama(job, self.password)
-        return "Ollama installed ✓"
+    def _do_engine(self, job, _arg):
+        skm.job_service(job, True)          # its programs are already here: _prepare()
+        return f"{ENGINE} ready ✓"
 
     def _do_remote(self, job, endpoint):
         host, port = endpoint
-        skm.job_connect(job, host, port, self.password)
+        skm.job_connect(job, host, port)
+        remove_unused_engine()
         return f"Linked to {host}:{port} ✓"
 
     def _pull(self, job, tag):
-        name = skm.full_name(tag)
-        if name in {m["name"] for m in skm.api_models(skm.LOCAL_URL, timeout=10)}:
-            return f"{skm.short_name(name)} is already installed ✓"
-        skm.job_pull(job, name)
+        name = skm.job_pull(job, tag)
         return f"{skm.short_name(name)} ready ✓"
 
     def _do_model(self, job, tag):
@@ -1084,8 +1066,8 @@ class SetupWorker(QObject):
         return f"{_VISION.NAME} ready ✓"
 
     def _do_apps(self, job, _arg):
-        """Group 'skai' (write SKAI_ Memory), the SKAI_ Memory host of SKAI for Firefox, and the
-        suite settings with the model the apps use, as in SKAI Manager → SETUP."""
+        """Group 'skai' (write SKAI_ Memory) and the SKAI_ Memory host of SKAI for Firefox, as in SKAI
+        Manager → SETUP; then which model the apps use."""
         job.report(5, "SKAI_ Memory access…")
         g = skm.group_state()
         if not g["exists"]:
@@ -1107,11 +1089,12 @@ class SetupWorker(QObject):
                 self.notes.append(f"Memory link of SKAI for Firefox: {str(e).splitlines()[0]} "
                                   "(SKAI Manager → SETUP).")
 
-        job.report(85, "Settings of the SKAI apps…")
+        job.report(85, "Checking the model the SKAI apps use…")
         try:
-            self.chat_model = skm.write_suite_settings(skm.api_models(skm.LOCAL_URL, timeout=15))
+            best = skm.best_model(skm.api_models(skm.LOCAL_URL, timeout=15))
+            self.chat_model = skm.short_name(best["name"]) if best else ""
         except Exception as e:
-            self.notes.append(f"Settings of the SKAI apps not written: {e}")
+            self.notes.append(f"The AI did not answer at the last check: {e}")
         return "SKAI apps ready ✓"
 
 
@@ -1178,15 +1161,17 @@ class SkaiSetupWindow(QMainWindow):
         self.setMinimumSize(820, 600)
         self.setStyleSheet(STYLESHEET)
         self.showFullScreen()
-        self._selected_model_idx = _DEFAULT_MODEL_IDX  # index in MODELS, REMOTE_IDX or CUSTOM_IDX
-        self._custom = None            # {"tag", "size"} of the model chosen by name
+        self._scan = {}                # what Colibrì's scan of this computer found
+        self._preparing = None         # the running _Call that installs Colibrì and scans
+        self._selected = None          # id of a model of the scan, REMOTE or CUSTOM
+        self._custom = None            # {"tag", "name", "size"} of the model found by name
         self._search_text = ""         # what the user wrote in the by-name field
         self._versions_for = None      # (name, versions) shown under the by-name field
-        self._custom_req = None        # the model name being checked on ollama.com (the last choice)
+        self._custom_req = None        # the repository whose versions are being read (the last choice)
         self._screen = None
         self._remote_text = ""         # what the user wrote on the remote PC page
         self._remote_ok = None         # (host, port, test result) of the last good TEST
-        self._remote = None            # (host, port) the install links to, None = local Ollama
+        self._remote = None            # (host, port) the install links to, None = this computer
         self._secondary = {}           # secondary key -> index in its choices, None = none
         self._relogin = False          # the user joined the group 'skai': log out and back in
         self._chat_model = ""          # the model the SKAI apps will use
@@ -1200,7 +1185,7 @@ class SkaiSetupWindow(QMainWindow):
         self._net_msg = ("", "hint")   # (text, label style) under the title of the network page
         self._after_net = self._show_welcome   # where the wizard goes once Internet works
         self._net_back = None          # the page "← Back" of the network page goes to, None = none
-        self._lan_only = False         # no Internet: only the Ollama of a PC on the local network
+        self._lan_only = False         # no Internet: only the AI of a PC on the local network
         self._closing = False          # the wizard is closing for good (it already removed itself)
         self._asking_close = False     # the “Don't install SKAI” question is open
         self._finished = False         # the last page (setup completed or failed) is shown
@@ -1549,7 +1534,7 @@ class SkaiSetupWindow(QMainWindow):
         body.addWidget(_label("NO INTERNET CONNECTION", "section"))
         body.addSpacing(6)
         body.addWidget(_label(
-            f"SKAI downloads Ollama and the models from the Internet, but {PING_HOST} (Cloudflare) "
+            f"SKAI downloads the AI engine and the models from the Internet, but {PING_HOST} (Cloudflare) "
             "does not answer. Connect to a network here: it is saved in the system, so it connects "
             "by itself at the next logins and after a reboot. Without a connection, “Don't install "
             "SKAI” removes the wizard: SKAI Manager installs everything later.", "hint"))
@@ -1616,7 +1601,7 @@ class SkaiSetupWindow(QMainWindow):
 
     def _no_internet_banner(self, kind):
         """Connected to a network that does not reach the Internet: says which kind it is, and offers
-        the Ollama of a PC on this network, or not installing SKAI now (SKAI Manager does it later)."""
+        the AI of a PC on this network, or not installing SKAI now (SKAI Manager does it later)."""
         box = QFrame()
         box.setObjectName("model_card_selected")
         lay = QVBoxLayout(box)
@@ -1629,10 +1614,10 @@ class SkaiSetupWindow(QMainWindow):
         else:
             title = "LOCAL NETWORK WITHOUT INTERNET"
             text = ("You are connected to a network that only reaches the computers inside it: "
-                    "Ollama and the models can't be downloaded from here.")
+                    "the AI engine and the models can't be downloaded from here.")
         lay.addWidget(_label(title, "section"))
         lay.addWidget(_label(
-            text + "\n\nYou can still use the Ollama of another PC on this same network (nothing is "
+            text + "\n\nYou can still use the AI of another PC on this same network (nothing is "
             "downloaded here). Or press “Don't install SKAI” below: the wizard removes itself and, once "
             "you are connected to the Internet normally, SKAI Manager (launcher, guide or Alt+F9) "
             "installs everything this wizard installs.", "hint"))
@@ -1647,9 +1632,9 @@ class SkaiSetupWindow(QMainWindow):
     def _continue_lan(self):
         if self._net_busy:
             return
-        log("Continue on the local network: the Ollama of another PC")
+        log("Continue on the local network: the AI of another PC")
         self._lan_only = True
-        self._selected_model_idx = REMOTE_IDX
+        self._selected = REMOTE
         self._show_remote()
 
     def _back_to_network(self):
@@ -1666,8 +1651,8 @@ class SkaiSetupWindow(QMainWindow):
                  "With OK this wizard removes itself and does not come back. If you change your mind, "
                  "SKAI Manager does it: connect to the Internet as usual (for a network with a login "
                  "page: open the browser and log in) and open SKAI Manager, from the launcher, the "
-                 "guide or with Alt+F9. It installs everything this wizard installs (Ollama, the "
-                 "models, the Ollama of another PC, the SKAI apps setup).\n\n"
+                 "guide or with Alt+F9. It installs everything this wizard installs (the AI engine, the "
+                 "models, the AI of another PC, the SKAI apps setup).\n\n"
                  "Cancel (or Esc) goes back.",
             ok_text="  OK, remove the wizard  ")
         ok = self._run_overlay(overlay)
@@ -1853,8 +1838,8 @@ class SkaiSetupWindow(QMainWindow):
             "SKAI puts a local AI into your system: it runs on this computer,\n"
             "with no cloud and no external connections.\n\n"
             "The next pages install what SKAI needs, one choice at a time:\n"
-            "  1.  Ollama, the engine that runs the AI models\n"
-            "  2.  a text model, the AI the apps talk with\n"
+            "  1.  Colibrì, the engine that runs the AI models\n"
+            "  2.  a text model, chosen for this computer: the AI the apps talk with\n"
             "  3.  secondary models (optional), e.g. search by meaning\n"
             "  4.  the SKAI apps setup (shared memory, Firefox link, settings)\n\n"
             "An Internet connection is needed. Do you want to proceed?"
@@ -1867,13 +1852,101 @@ class SkaiSetupWindow(QMainWindow):
 
         row = QHBoxLayout()
         row.setSpacing(16)
-        row.addWidget(_button("  Choose and install  →", "primary", self._show_model_select))
+        row.addWidget(_button("  Choose and install  →", "primary", self._show_prepare))
         row.addStretch()
         row.addWidget(_button("Use the OS without AI", "secondary", self._no_ai))
         self.content.addLayout(row)
         self.content.addStretch()
 
-    # ── Screen 2 — text model ─────────────────────────────
+    # ── Screen 2 — Colibrì and its scan ────────────────────
+    def _show_prepare(self):
+        """Installs Colibrì for this user (no root needed) and lets it look at the computer: only then the
+        wizard knows which models to propose."""
+        if engine.installed() and self._scan:
+            self._show_model_select()
+            return
+        self._screen = self._show_prepare
+        log(f"Page: {ENGINE} and its scan")
+        self._clear_content()
+        self.content.addWidget(_label("STEP 1 OF 3  ·  A LOOK AT THIS COMPUTER", "section"))
+        self.content.addSpacing(6)
+        self.content.addWidget(_label(
+            f"{ENGINE} is downloaded (about {skm.human_size(engine.download_size())}). Then it measures the memory, the "
+            "processor, the graphics card and the disk, to propose the models that suit this computer. "
+            "Nothing of this leaves the computer.", "hint"))
+        self.content.addSpacing(20)
+        self._prepare_bar = StepBar("Starting…")
+        self._prepare_bar.report(None, None)
+        self.content.addWidget(self._prepare_bar)
+        self.content.addSpacing(30)
+        self._btn_retry = _button("  Try again  ", "primary", self._show_prepare)
+        self._btn_retry.hide()
+        self._buttons(self._btn_retry, _button("← Back", "secondary", self._leave_prepare),
+                      _button("Use the AI of another PC", "secondary", self._prepare_remote))
+        self.content.addStretch()
+        why = engine.problem()
+        if why:
+            self._prepare_bar.mark_error(why)
+        elif skm.port_taken():
+            self._prepare_bar.mark_error(f"Another program answers on the port {skm.ENGINE_PORT} of this computer, where "
+                                         "the AI engine has to. Press “Back” and choose not to use the AI now: "
+                                         "SKAI Manager → SETUP → INSTALL finds it and can turn it off.")
+        elif self._preparing is None:
+            self._preparing = self._start_call(self._prepare, done=self._prepared, failed=self._prepare_failed)
+            self._preparing.progress.connect(self._prepare_progress)
+
+    @staticmethod
+    def _prepare(job):
+        skm.job_install_programs(job)
+        return skm.job_scan(job)
+
+    @Slot(object, str)
+    def _prepare_progress(self, pct, text):
+        if self._screen == self._show_prepare:
+            self._prepare_bar.report(pct, text)
+
+    def _prepared(self, found):
+        self._preparing = None
+        self._scan = found
+        chosen = next((m["id"] for m in found["models"] if m["recommended"]), None)
+        log(f"{ENGINE} recommends {chosen or 'no model'} ({found['machine']})")
+        if self._selected is None:
+            self._selected = chosen
+        if self._screen == self._show_prepare:
+            self._show_model_select()
+
+    def _prepare_failed(self, msg):
+        cancelled, self._preparing = self._preparing and self._preparing.cancelled, None
+        if self._screen != self._show_prepare:
+            return
+        if cancelled:               # back on this page while the old download was stopping
+            self._show_prepare()
+            return
+        self._prepare_bar.mark_error(msg)
+        self._btn_retry.show()
+
+    def _stop_prepare(self):
+        if self._preparing is not None:
+            self._preparing.cancelled = True
+
+    def _leave_prepare(self):
+        self._stop_prepare()
+        self._show_welcome()
+
+    def _prepare_remote(self):
+        self._stop_prepare()
+        self._selected = REMOTE
+        self._show_remote()
+
+    def _back_to_models(self):
+        """From the page of the remote PC."""
+        if self._selected == REMOTE and not self._scan:
+            self._selected = None
+            self._show_welcome()
+        else:
+            self._show_model_select()
+
+    # ── Screen 3 — text model ─────────────────────────────
     def _show_model_select(self):
         self._screen = self._show_model_select
         log("Page: text model")
@@ -1881,69 +1954,68 @@ class SkaiSetupWindow(QMainWindow):
 
         body, area = self._page()
         self._model_area = area
-        body.addWidget(_label("STEP 1 OF 2  ·  TEXT MODEL", "section"))
+        body.addWidget(_label("STEP 2 OF 3  ·  TEXT MODEL", "section"))
         body.addSpacing(6)
+        chosen = engine.cards(self._scan)
         body.addWidget(_label(
-            "The model SKAI talks with in every app. Bigger models answer better but need more RAM "
-            "and disk: RECOMMENDED fits most desktops, on a laptop take BALANCED or LIGHT. A light PC "
-            "can also use the Ollama of a more powerful one (first card).", "hint"))
+            "The model SKAI talks with in every app. " +
+            (f"{ENGINE} looked at this computer and proposes these: RECOMMENDED suits it best, a bigger one answers "
+             "better but is slower and leaves less memory to the other programs. " if chosen else skm.NO_ADVICE + " ")
+            + "A light PC can also use the AI of a more powerful one (first card).", "hint"))
         body.addSpacing(12)
 
-        # the cards: the remote PC first, then the Qwen 2.5 family
+        # the cards: the remote PC first, then the models of the scan
         cards = QVBoxLayout()
         cards.setContentsMargins(0, 0, 8, 0)
         cards.setSpacing(8)
         self._model_card_frames = {}
-        order = [REMOTE_IDX] + list(range(len(MODELS)))
-        for idx in order:
-            if idx == REMOTE_IDX:
-                _tag, name, size, badge, desc, hw = REMOTE_CARD
-                badge_obj = "badge_remote"
-            else:
-                _tag, name, size, badge, desc, hw = MODELS[idx]
-                badge_obj = BADGE_IDS[idx]
+        rows = [(REMOTE, *REMOTE_CARD[:3], "badge_remote", *REMOTE_CARD[3:])]
+        for badge, m in chosen:
+            rows.append((m["id"], m["name"], f"{m['gb']:g} GB", badge, skm.BADGE_IDS[skm.TIERS.index(badge)],
+                         f"{m['about'][:1].upper()}{m['about'][1:]}. {skm.version_tip(m)}".replace("\n", " "),
+                         self._needs(m)))
+        for key, name, size, badge, badge_obj, desc, hw in rows:
             card = self._card(name, size, badge, badge_obj, desc, hw,
-                              idx == self._selected_model_idx, lambda i=idx: self._select_model(i))
+                              key == self._selected, lambda k=key: self._select_model(k))
             cards.addWidget(card)
-            self._model_card_frames[idx] = card
+            self._model_card_frames[key] = card
         cards.addStretch()
         body.addLayout(cards)
         body.addSpacing(20)
-        # the chosen card comes into view while the page gets its size (14B is below the fold on
-        # small screens); later changes (the versions appearing) do not move the page back to it
+        # the chosen card comes into view while the page gets its size; later changes (the versions
+        # appearing) do not move the page back to it
         self._page_shown = time.time()
         area.verticalScrollBar().rangeChanged.connect(lambda _lo, _hi, a=area: self._chosen_in_view(a))
 
         body.addStretch()
-        # a model of the Ollama library by name: under the cards, out of the scrolling part, so it is
-        # always in view and nobody thinks the cards are the only choice. The suggestion list under
-        # the field is the only list: Enter (or a click on a suggestion) checks the name and goes on.
+        # a model of Hugging Face by name: under the cards, out of the scrolling part, so it is
+        # always in view and nobody thinks the cards are the only choice
         self.content.addSpacing(12)
-        self.content.addWidget(_label("OR INSTALL A MODEL BY NAME", "section"))
+        self.content.addWidget(_label("OR FIND A MODEL ON HUGGING FACE", "section"))
         self.content.addSpacing(4)
         self.content.addWidget(_label(
-            "Not only the cards above: any model of the Ollama library (ollama.com/library), e.g. "
-            "llama3.2, mistral, gemma3. Suggestions open while you type; a model with more versions "
-            "shows them under the field (1b, 3b, 8b…).", "hint"))
+            f"Write a name (qwen3, mistral, coder…): the list shows the models {ENGINE} can run. Choose one, then one "
+            "of its versions: ★ suits this computer best. SKAI does not check these models.", "hint"))
         self.content.addSpacing(6)
         self._search_edit = QLineEdit(self._search_text)
-        self._search_edit.setPlaceholderText("Model name…  (Enter to choose it)")
+        self._search_edit.setPlaceholderText("Name of a model…")
         self._search_edit.textEdited.connect(self._search_edited)
         self._search_edit.returnPressed.connect(self._enter_pressed)
         self._suggest = skm.ModelCompleter(self._search_edit)
         self._suggest.picked.connect(self._suggestion_picked)
+        self._suggest.status.connect(self._search_status)
         self.content.addWidget(self._search_edit)
         self.content.addSpacing(4)
         self._custom_lbl = _label("", "ok")
         self.content.addWidget(self._custom_lbl)
-        # the versions of the chosen model, one button each (as in Skorpion OS 4.0)
+        # the versions of the chosen model, one button each
         self._version_box = QWidget()
         vl = QVBoxLayout(self._version_box)
         vl.setContentsMargins(0, 0, 0, 0)
         vl.setSpacing(6)
         self._version_title = _label("", "hint")
         vl.addWidget(self._version_title)
-        self._version_row = QHBoxLayout()
+        self._version_row = QGridLayout()
         self._version_row.setSpacing(6)
         vl.addLayout(self._version_row)
         self._version_box.hide()
@@ -1957,58 +2029,57 @@ class SkaiSetupWindow(QMainWindow):
         if self._versions_for:                  # a theme switch redraws the page: keep them
             self._show_versions(*self._versions_for)
 
+    @staticmethod
+    def _needs(m):
+        return (f"RAM: {m['ram_min']:g} GB at least, {m['ram_good']:g} GB to run well"
+                + (f"  ·  License: {m['license']}" if m["license"] else ""))
+
     def _chosen_in_view(self, area):
         if time.time() - self._page_shown > 1.0:
             return
-        frame = self._model_card_frames.get(self._selected_model_idx)
+        frame = self._model_card_frames.get(self._selected)
         if frame is not None:
             area.ensureWidgetVisible(frame, 0, 8)
 
-    def _select_model(self, idx: int):
-        """Updates the highlighted card and the chosen model index."""
-        self._selected_model_idx = idx
-        self._select_frames(self._model_card_frames, idx)
+    def _select_model(self, key):
+        """Updates the highlighted card and the chosen model."""
+        self._selected = key
+        self._select_frames(self._model_card_frames, key)
         self._show_custom()
 
+    def _custom_text(self, text, style):
+        if self._screen != self._show_model_select:
+            return
+        self._custom_lbl.setObjectName(style)
+        self._repolish(self._custom_lbl)
+        self._custom_lbl.setText(text)
+
     def _show_custom(self):
-        if self._selected_model_idx == CUSTOM_IDX and self._custom:
-            size = skm.human_size(self._custom["size"]) if self._custom["size"] else "unknown size"
-            self._custom_lbl.setText(f"✓ Chosen: {self._custom['tag']}  ({size})")
-        else:
-            self._custom_lbl.setText("")
-        self._btn_confirm_model.setEnabled(self._selected_model_idx != CUSTOM_IDX or bool(self._custom))
+        custom = self._custom if self._selected == CUSTOM else None
+        self._custom_text(f"✓ Chosen: {custom['name']}  ({skm.human_size(custom['size'])})" if custom else "", "ok")
+        self._btn_confirm_model.setEnabled(bool(custom) if self._selected == CUSTOM else self._selected is not None)
 
     def _model_chosen(self):
-        log("Text model chosen: " + ("the Ollama of another PC" if self._selected_model_idx == REMOTE_IDX
-                                     else self._text_model()[0]))
-        if self._selected_model_idx == REMOTE_IDX:
+        if self._selected == REMOTE:
+            log("Text model chosen: the AI of another PC")
             self._show_remote()
         else:
+            log(f"Text model chosen: {self._text_model()[0]}")
             self._remote = None
             self._show_secondary()
 
-    # ── by name: suggestions, Enter, choice ──
+    # ── by name: suggestions, versions, choice ──
     def _search_edited(self, text):
-        """Keeps what the user writes (for a theme switch) and says so when the list of models
-        can't be shown (no Internet)."""
+        """Keeps what the user writes, for a theme switch."""
         self._search_text = text
-        self._versions_for = None
+        self._versions_for = self._custom_req = None
         self._version_box.hide()
-        QTimer.singleShot(0, self._check_list)   # after the suggestion list has had its turn
 
-    def _check_list(self):
-        if self._screen != self._show_model_select:
-            return
-        text = self._search_edit.text().strip()
-        job = skm.ModelCompleter._job
-        if text and skm.ModelCompleter.index is None:
-            if job is not None and job.isRunning():
-                QTimer.singleShot(500, self._check_list)   # still downloading the list
-                return
-            self._custom_failed("No Internet connection: the list of models can't be shown. "
-                                "Check the connection and try again.")
-        elif self._custom_lbl.objectName() == "error":
-            self._show_custom()                  # the list works again: no stale message
+    def _search_status(self, text):
+        if text:
+            self._custom_text(text, "hint")
+        else:
+            self._show_custom()
 
     def _suggestion_picked(self, name):
         """A click on a suggestion: the same as Enter."""
@@ -2016,119 +2087,67 @@ class SkaiSetupWindow(QMainWindow):
         self._enter_pressed()
 
     def _enter_pressed(self):
-        tag = self._search_edit.text().strip()
-        if tag:
-            self._search_text = tag
-            versions = skm.library_versions(tag)
-            if len(versions) > 1:      # more than one version: the user clicks the one to install
-                log(f"Versions of {tag}: {', '.join(versions)}")
-                self._show_versions(tag, versions)
-                return
-            self._choose_custom(tag)
+        repo = self._search_text = self._search_edit.text().strip()
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+            self._suggest.search()
+            return
+        self._versions_for, self._custom_req = None, repo       # only the last choice counts
+        self._version_box.hide()
+        self._custom_text(f"Looking at the versions of {repo}…", "hint")
+        self._start_call(lambda _job: engine.versions(repo), done=lambda found: self._versions_found(repo, found),
+                         failed=lambda msg: repo == self._custom_req and self._custom_text(msg, "error"))
 
-    def _show_versions(self, name, versions):
-        self._versions_for = (name, versions)
+    def _versions_found(self, repo, found):
+        if repo == self._custom_req and self._screen == self._show_model_select:
+            log(f"Versions of {repo}: {', '.join(v['version'] for v in found)}")
+            self._show_custom()
+            self._show_versions(repo, found)
+
+    def _show_versions(self, repo, versions):
+        self._versions_for = (repo, versions)
         self._clear_layout(self._version_row)
+        fits = any(v["fits"] for v in versions)
         self._version_title.setText(
-            f"Versions of {name}: the number is the size in billions of parameters (bigger = better "
-            "answers, but more RAM and disk). Click the one to install.")
-        for size in versions:
-            tag = f"{name}:{size}"
-            b = _button(size, "variant", lambda _=False, t=tag: self._version_clicked(t))
-            b.setToolTip(f"Install {tag}")
-            self._version_row.addWidget(b)
-        self._version_row.addStretch()
+            f"Versions of {repo}: a bigger one answers better, but needs more memory and is slower. Click the one "
+            "to install." if fits else
+            f"{repo} is too big for this computer. " + (versions[0]["reason"] + "." if versions else ""))
+        for i, v in enumerate(versions):
+            b = _button(f"{v['version']}  ·  {v['gb']:.2f} GB" + ("  ★" if v["recommended"] and v["fits"] else ""),
+                        "variant", lambda _=False, v=v: self._version_clicked(repo, v))
+            b.setToolTip(skm.version_tip(v))
+            b.setEnabled(v["fits"])
+            self._version_row.addWidget(b, i // 3, i % 3)
         self._version_box.show()
 
-    def _version_clicked(self, tag):
+    def _version_clicked(self, repo, version):
+        tag = f"{repo}:{version['version']}"
         log(f"Version chosen: {tag}")
-        self._search_text = tag
-        self._search_edit.setText(tag)
-        self._choose_custom(tag)
-
-    def _choose_custom(self, tag):
-        """Checks on ollama.com that `tag` can be downloaded; if so it becomes the chosen text model
-        and the wizard goes to the next step, otherwise it says why."""
-        if not re.fullmatch(r"[\w.\-/]+(:[\w.\-]+)?", tag):
-            self._custom_failed(f"Model not found: “{tag}” is not a model name.")
-            return
-        if "cloud" in skm.full_name(tag).rsplit(":", 1)[-1].lower():
-            self._custom_failed(f"{tag} is a cloud model: it does not run on this computer, so SKAI can't use it.")
-            return
-        if skm.model_kind({"name": tag}) == "embedding":
-            self._custom_failed(f"{tag} is an embedding model: it can't chat, so it can't be the text model.")
-            return
-        self._custom_lbl.setObjectName("hint")
-        self._repolish(self._custom_lbl)
-        self._custom_lbl.setText(f"Looking up {tag} on ollama.com…")
-        self._custom_req = tag       # only the last choice counts (two quick clicks on the versions)
-
-        def work(_job, t):
-            try:
-                return skm.manifest_size(t)
-            except skm.requests.RequestException:
-                return "offline", None
-
-        def done(res, t=tag):
-            if t != self._custom_req:
-                log(f"Check of {t} ignored: {self._custom_req} was chosen after it")
-                return
-            exists, size = res
-            if exists == "offline":
-                self._custom_failed("No Internet connection: ollama.com can't be reached, so the model "
-                                    "can't be checked. Check the connection and try again.")
-                return
-            if exists is False:
-                self._custom_failed(f"Model not found: Ollama has no downloadable model called “{t}”.")
-                return
-            self._custom = {"tag": skm.short_name(skm.full_name(t)), "size": size}
-            if self._screen == self._show_model_select:
-                self._custom_lbl.setObjectName("ok")
-                self._repolish(self._custom_lbl)
-                self._select_model(CUSTOM_IDX)
-                QTimer.singleShot(600, self._go_on_with_custom)   # a moment to read "✓ Chosen"
-
-        self._start_call(work, tag, done=done,
-                         failed=lambda msg, t=tag: t == self._custom_req
-                         and self._custom_failed(f"Could not check {t}: {msg}"))
-
-    def _go_on_with_custom(self):
-        last = skm.short_name(skm.full_name(self._custom_req or ""))
-        if self._screen == self._show_model_select and self._selected_model_idx == CUSTOM_IDX \
-                and self._custom and self._custom["tag"] == last:   # not if another one was clicked since
-            self._model_chosen()
-
-    def _custom_failed(self, msg):
-        if self._screen != self._show_model_select:
-            return
-        self._custom_lbl.setObjectName("error")
-        self._repolish(self._custom_lbl)
-        self._custom_lbl.setText(msg)
+        self._custom = {"tag": tag, "name": f"{re.sub('-GGUF$', '', repo.split('/')[-1], flags=re.I)} {version['version']}", "size": version["gb"] * 1e9,
+                        "needs": self._needs(version)}
+        self._select_model(CUSTOM)
 
     def _text_model(self):
-        """(tag, name, size text, size in bytes, tier index or None) of the chosen text model."""
-        if self._selected_model_idx == CUSTOM_IDX and self._custom:
-            size = self._custom["size"]
-            return (self._custom["tag"], self._custom["tag"],
-                    skm.human_size(size) if size else "unknown size", size, None)
-        tag, name, size, *_ = MODELS[self._selected_model_idx]
-        return tag, name, size, _approx_bytes(size), self._selected_model_idx
+        """(tag, name, size in bytes, what it needs) of the chosen text model."""
+        if self._selected == CUSTOM:
+            return tuple(self._custom[k] for k in ("tag", "name", "size", "needs"))
+        m = next(m for m in self._scan["models"] if m["id"] == self._selected)
+        return m["id"], m["name"], m["gb"] * 1e9, self._needs(m)
 
     # ── Screen 2b — remote PC ─────────────────────────────────
     def _show_remote(self):
         self._screen = self._show_remote
-        log("Page: Ollama of another PC")
+        log("Page: AI of another PC")
         self._clear_content()
 
-        self.content.addWidget(_label("LOCAL NETWORK  ·  THE OLLAMA OF ANOTHER PC" if self._lan_only
-                                      else "STEP 1 OF 2  ·  THE OLLAMA OF ANOTHER PC", "section"))
+        self.content.addWidget(_label("LOCAL NETWORK  ·  THE AI OF ANOTHER PC" if self._lan_only
+                                      else "THE AI OF ANOTHER PC", "section"))
         self.content.addSpacing(12)
         self.content.addWidget(_label(
-            "Write the address of the computer that runs Ollama (IP or name, port 11434 if you "
+            "Write the address of the computer that runs the AI (IP or name, port 11434 if you "
             "do not write one) and press TEST. Nothing is downloaded on this computer: every SKAI "
             "app keeps talking to localhost:11434 and the other PC does the work.\n\n"
-            "On the other PC Ollama must listen on the network (OLLAMA_HOST=0.0.0.0) and have "
-            "the models already downloaded.", "hint"))
+            "On the other PC turn on “Let other computers use this one” (SKAI Manager → REMOTE PC) and "
+            "have the models already downloaded.", "hint"))
         self.content.addSpacing(20)
 
         row = QHBoxLayout()
@@ -2148,7 +2167,7 @@ class SkaiSetupWindow(QMainWindow):
 
         self._btn_connect = _button("  Continue  →", "primary", self._remote_chosen)
         self._buttons(self._btn_connect, _button(
-            "← Back", "secondary", self._back_to_network if self._lan_only else self._show_model_select))
+            "← Back", "secondary", self._back_to_network if self._lan_only else self._back_to_models))
         self.content.addStretch()
 
         if self._remote_ok:
@@ -2157,7 +2176,7 @@ class SkaiSetupWindow(QMainWindow):
         self._remote_edit.setFocus()
 
     def _remote_chosen(self):
-        log(f"Remote Ollama chosen: {self._remote_ok[0]}:{self._remote_ok[1]}")
+        log(f"Remote PC chosen: {self._remote_ok[0]}:{self._remote_ok[1]}")
         self._remote = self._remote_ok[:2]
         self._show_confirm()
 
@@ -2188,8 +2207,7 @@ class SkaiSetupWindow(QMainWindow):
             return
         self._btn_test.setEnabled(True)
         if not res["models"]:
-            self._remote_failed(f"{host}:{port} runs Ollama {res['version']}, but has no model. "
-                                "Download one there first (ollama pull …).")
+            self._remote_failed(f"{host}:{port} answers, but has no model. Download one there first.")
             return
         self._remote_ok = (host, port, res)
         self._show_remote_ok(res)
@@ -2199,7 +2217,7 @@ class SkaiSetupWindow(QMainWindow):
         best = skm.best_model(res["models"])
         self._remote_result.setObjectName("ok")
         self._remote_result.setText(
-            f"✓ Ollama {res['version']}, {len(res['models'])} model(s). "
+            f"✓ It answers, with {len(res['models'])} model(s). "
             f"Automatic model: {best['name'] if best else 'none (only embedding models)'} "
             "(the most parameters); SKAI Manager can give each app another one.")
         self._repolish(self._remote_result)
@@ -2221,24 +2239,20 @@ class SkaiSetupWindow(QMainWindow):
         self._clear_content()
 
         body, _area = self._page()
-        body.addWidget(_label("STEP 2 OF 2  ·  SECONDARY MODELS", "section"))
+        body.addWidget(_label("STEP 3 OF 3  ·  SECONDARY MODELS", "section"))
         body.addSpacing(6)
         body.addWidget(_label(
             "Extra models that some SKAI features use besides the text model. They are optional: "
             "choose one per kind, or skip it. SKAI Manager can add or remove them later.", "hint"))
         body.addSpacing(12)
 
-        tier = self._text_model()[4]          # the embedding of the same tier is preselected
         cards = QVBoxLayout()
         cards.setContentsMargins(0, 0, 8, 0)
         cards.setSpacing(8)
         self._secondary_frames = {}
         for kind in SECONDARY:
             key = kind["key"]
-            if key not in self._secondary:   # preselect the one of the text model's tier
-                self._secondary[key] = kind["default"](tier) if "default" in kind else \
-                    tier if tier is not None and tier < len(kind["choices"]) \
-                    else min(_DEFAULT_MODEL_IDX, len(kind["choices"]) - 1)
+            self._secondary.setdefault(key, kind["default"])
             cards.addWidget(_label(kind["title"], "section"))
             cards.addWidget(_label(kind["desc"], "hint"))
             cards.addSpacing(4)
@@ -2288,23 +2302,22 @@ class SkaiSetupWindow(QMainWindow):
 
         if self._remote:
             host, port = self._remote
-            lines = ["This computer will use the Ollama of another PC:",
+            lines = ["This computer will use the AI of another PC:",
                      f"  •  link to {host}:{port}  (nothing is downloaded here)",
                      "  •  SKAI apps setup: SKAI_ Memory access, Firefox memory link, settings"]
             back = self._show_remote
             enough = True
         else:
-            _tag, name, size, size_b, tier = self._text_model()
+            _tag, name, size, needs = self._text_model()
             lines = ["You are about to install:",
-                     "  •  Ollama  (the engine, about 1-2 GB)",
-                     f"  •  text model  {name}  ({size})"]
-            need = OLLAMA_BYTES + (size_b or 0)
+                     f"  •  {ENGINE}, the engine that runs the AI  (already downloaded)",
+                     f"  •  text model  {name}  ({skm.human_size(size)})"]
+            need = engine.DISK + size
             for _t, sname, ssize, _step in self._secondary_tags():
                 lines.append(f"  •  secondary model  {sname}  ({ssize})")
                 need += (_approx_bytes(ssize) or 0) + (_VISION.EXTRA if _step == "vision" else 0)
             lines.append("  •  SKAI apps setup: SKAI_ Memory access, Firefox memory link, settings")
-            if tier is not None:
-                lines += ["", "Recommended hardware for the text model:", f"  {MODELS[tier][5]}"]
+            lines += ["", "The text model needs:", f"  {needs}"]
             free = skm.free_space()
             enough = free is None or need * 1.05 <= free
             if free is not None:
@@ -2338,8 +2351,7 @@ class SkaiSetupWindow(QMainWindow):
     def _install_now(self):
         remote = self._remote
         # ── ask for password before building the screen ─────
-        password = self._ask_sudo("Root permissions are required to set up SKAI." if remote
-                                  else "Root permissions are required to install Ollama.")
+        password = self._ask_sudo("Root permissions are required to set up the SKAI apps.")
         if password is None:
             self._show_confirm()
             return
@@ -2352,8 +2364,8 @@ class SkaiSetupWindow(QMainWindow):
             titles = [f"Remote PC  {remote[0]}:{remote[1]}"]
         else:
             tag = self._text_model()[0]
-            plan = [("ollama", None), ("model", tag)]
-            titles = ["Ollama", f"Text model  {tag}"]
+            plan = [("engine", None), ("model", tag)]
+            titles = [ENGINE, f"Text model  {tag}"]
             for stag, _n, _s, step in self._secondary_tags():
                 plan.append((step, stag))
                 titles.append(f"Secondary model  {stag}")
@@ -2428,7 +2440,7 @@ class SkaiSetupWindow(QMainWindow):
 
         notes = []
         if success and self._remote:
-            notes.append(f"SKAI uses the Ollama of {self._remote[0]}:{self._remote[1]} "
+            notes.append(f"SKAI uses the AI of {self._remote[0]}:{self._remote[1]} "
                          "(SKAI Manager → REMOTE PC).")
         if success and self._chat_model:
             notes.append(f"The SKAI apps use {self._chat_model}.")
@@ -2474,6 +2486,10 @@ class SkaiSetupWindow(QMainWindow):
         """Closes the wizard and deletes the script."""
         log("Wizard closed")
         self._closing = True
+        self._stop_prepare()
+        for call, _relay in list(self._calls):
+            call.wait(5000)
+        remove_unused_engine()
         self._delete_self()
         QApplication.quit()
 
@@ -2543,21 +2559,19 @@ def is_live_session() -> bool:
 
 
 def already_setup() -> bool:
-    """SKAI is already set up: this computer uses another PC's Ollama, or the local Ollama has a
-    text model (any chat model, also one installed by name)."""
+    """SKAI is already set up: this computer uses the AI of another PC, or has the engine with a text model."""
     if skm.load_remote().get("connected"):
         return True
-    if shutil.which("ollama") is None:
-        return False
-    try:
-        result = subprocess.run(
-            ["ollama", "list"],
-            capture_output=True, text=True, timeout=10
-        )
-        names = [line.split()[0] for line in result.stdout.splitlines()[1:] if line.strip()]
-        return any(skm.model_kind({"name": n}) == "chat" for n in names)
-    except Exception:
-        return False
+    return skm.engine_installed() and any(m.get("kind") == "chat" for m in engine.models().values())
+
+
+def remove_unused_engine():
+    """Colibrì came only for its scan, then the user chose another PC or no AI: it leaves no files behind."""
+    if engine.installed() and not engine.unit_file().exists() and not engine.models():
+        try:
+            engine.uninstall(True)
+        except OSError as e:
+            log(f"{ENGINE} not removed: {e}", "WARN")
 
 
 def _remove_svr_setup():

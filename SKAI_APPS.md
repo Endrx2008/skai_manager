@@ -1,7 +1,7 @@
 # SKAI apps: how an app gets its model from SKAI Manager
 
 SKAI Manager lets the user choose, for every Skorpion app that uses the local AI, whether its
-SKAI features are on and which Ollama model it uses. This file says what an app has to do to
+SKAI features are on and which local model it uses. This file says what an app has to do to
 take part. A new app follows these rules and appears in SKAI Manager by itself: SKAI Manager
 does not need to change.
 
@@ -43,8 +43,6 @@ SKAI Manager writes `~/.config/skorpion-suite/settings.json` (`$XDG_CONFIG_HOME`
 
 ```json
 {
-  "ollama_host": "http://localhost:11434",
-  "ollama_model": "qwen2.5:14b",
   "skai_enabled": true,
   "vision_enabled": true,
   "skai_apps": {
@@ -60,15 +58,21 @@ SKAI Manager writes `~/.config/skorpion-suite/settings.json` (`$XDG_CONFIG_HOME`
 | `skai_apps.<id>.enabled` | Switch of this app. Missing = on |
 | `skai_apps.<id>.chat_model` | `""` or missing = automatic, else a model name |
 | `skai_apps.<id>.embed_model` | `""` or missing = automatic, `"off"` = no embedding model, else a model name |
-| `ollama_host` | Where Ollama answers |
-| `ollama_model` | Kept for older app versions only: the automatic chat model. New code ignores it |
+| `host` | Where the AI engine answers. SKAI Manager does not write it: missing = `http://localhost:11434`, also with a remote PC (`skai_remote.py` forwards that port) |
 
 Read the file each time a SKAI feature starts (it is small), so a change in SKAI Manager counts
 at once, without restarting the app.
 
 ## 3. Pick the model
 
-The app asks Ollama for its models (`GET /api/tags`) and then:
+The AI engine (`skai_engine.py`: Colibrì for the models that talk, llama.cpp for the embedding ones) answers on
+`http://localhost:11434`. What an app may use: `GET /api/tags`, `/api/ps`, `/api/version`; `POST /api/show`,
+`/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/pull`, `/v1/chat/completions`; `DELETE /api/delete`.
+It answers to programs, to browser extensions and to pages of this computer, not to web sites. A name the apps show or
+keep is the one `/api/tags` gives; models think only when the request says `"think": true`; with `"format"` the answer is
+JSON, but most models are only told to write it, so check what comes back.
+
+The app asks the engine for its models (`GET /api/tags`) and then:
 
 1. **AI off.** If `skai_enabled` or the app's `enabled` is `false`, the SKAI features do not
    run: show the shared "AI unavailable" message.
@@ -98,7 +102,7 @@ A Firefox extension can't read files in the home folder. When the descriptor has
   "description": "SKAI settings written by SKAI Manager",
   "type": "storage",
   "data": {"skai_enabled": true, "chat_model": "", "embed_model": "",
-           "ollama_host": "http://localhost:11434"}
+           "host": "http://localhost:11434"}
 }
 ```
 
@@ -113,7 +117,7 @@ experiment and does not need managed storage.
 
 ## 5. The vision model
 
-The model that looks at pictures (sk_images) is not an Ollama model and works with Ollama off or on another PC. It is
+The model that looks at pictures (sk_images) does not run in the AI engine and works with the engine off or on another PC. It is
 SigLIP 2, which turns pictures and words into numbers that can be compared. Only the setup wizard and SKAI Manager
 download and remove it (`skai_vision.py`), with the system packages it runs with (ONNX Runtime and NumPy): **an app
 downloads nothing**. It looks for the model and, when it is not there, sends the user to SKAI Manager.

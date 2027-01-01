@@ -6,13 +6,13 @@
 
 """SKAI remote link. Started by the systemd user service skai-remote.service,
 which SKAI Manager (Alt+F9) creates when the user connects to another
-computer's Ollama.
+computer's AI.
 
-It listens where the local Ollama normally listens (127.0.0.1:11434) and
+It listens where the local AI engine (skai_engine.py) normally listens (127.0.0.1:11434) and
 passes every connection, unchanged, to the other computer. So the launcher,
 the Firefox extension and every Skorpion app keep talking to
 "localhost:11434" and the work is done by the other computer. The local
-Ollama service is turned off while this runs (they need the same port)."""
+engine is turned off while this runs (they need the same port)."""
 
 import os
 import sys

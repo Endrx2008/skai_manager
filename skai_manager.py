@@ -12,15 +12,16 @@ does nothing).
              see SKAI_APPS.md): turn SKAI on or off for all of them or for one,
              and choose the model each one uses (chat model, and the embedding
              model for the apps that search by meaning).
-  Models     download Ollama models (the wizard's Qwen 2.5 family, the
-             embedding models, or any model found by name in the Ollama
-             library) and remove them; also the vision model that finds
-             the photos (skai_vision.py: it does not run in Ollama).
-  On / Off   stop or start the local Ollama service, and the vision model.
-  Remote PC  use the Ollama of another computer instead of the local one
-             (skai_remote.py forwards 127.0.0.1:11434 to it).
+  Models     download the models that Colibrì's scan of this computer
+             recommends, the embedding models, or any model found on
+             Hugging Face that Colibrì can run, and remove them; also the
+             vision model that finds the photos (skai_vision.py: apart).
+  On / Off   stop or start the AI engine (skai_engine.py), and the vision model.
+  Remote PC  use the AI of another computer instead of the local one
+             (skai_remote.py forwards 127.0.0.1:11434 to it), or let the
+             other computers use this one's.
   Setup      install, remove or replace what the setup wizard installs:
-             Ollama, the embedding and the vision model, the SKAI_ Memory access (group
+             Colibrì, the embedding and the vision model, the SKAI_ Memory access (group
              'skai') and the memory link of SKAI for Firefox (skaifox-memory).
              So everything stays manageable after the wizard deleted itself,
              also when there was no Internet during the wizard.
@@ -37,7 +38,6 @@ import grp
 import sys
 import json
 import html
-import difflib
 import time
 import shutil
 import socket
@@ -57,8 +57,9 @@ from PySide6 import QtWidgets, QtGui, QtCore, QtNetwork
 from PySide6.QtCore import Qt, Signal
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))  # skcommon.py, skai_settings.py
+sys.path.insert(0, str(HERE))  # skcommon.py, skai_*.py
 import skcommon  # noqa: E402
+import skai_engine  # noqa: E402
 import skai_settings  # noqa: E402
 import skai_vision  # noqa: E402
 from skcommon import PALETTES, FONT  # noqa: E402
@@ -203,34 +204,17 @@ INSTANCE_NAME = f"skorpion-skai-manager-{os.getuid()}"
 WIZARD = HERE / "wizard.py"            # deletes itself when the SKAI setup is over
 REMOTE_SCRIPT = HERE / "skai_remote.py"
 
-OLLAMA_PORT = 11434
-LOCAL_URL = f"http://127.0.0.1:{OLLAMA_PORT}"   # where every Skorpion app looks
-OLLAMA_UNIT = "ollama.service"
+ENGINE_PORT = skai_engine.PORT
+LOCAL_URL = f"http://127.0.0.1:{ENGINE_PORT}"   # where every Skorpion app looks
+ENGINE = skai_engine.NAME
+ENGINE_UNIT = skai_engine.UNIT          # a service of the user: no root needed
 REMOTE_UNIT = "skai-remote.service"
 CONFIG_HOME = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or pathlib.Path.home() / ".config")
 REMOTE_FILE = CONFIG_HOME / "skai" / "remote.json"
 USER_UNIT_FILE = CONFIG_HOME / "systemd" / "user" / REMOTE_UNIT
-MODELS_DIR = "/usr/share/ollama/.ollama/models"  # set by the wizard's systemd override
-SUITE_SETTINGS_FILE = CONFIG_HOME / "skorpion-suite" / "settings.json"  # Ollama host + model for the apps
-SUITE_OLLAMA_HOST = f"http://localhost:{OLLAMA_PORT}"
-
-LIBRARY_URL = "https://ollama.com"
-OLLAMA_INSTALL_URL = "https://ollama.com/install.sh"
-# Written by the setup wizard (and by Setup → Ollama → install): CORS for the Firefox extension,
-# only this computer, the models folder SKAI Manager reads
-OLLAMA_DROPIN_DIR = "/etc/systemd/system/ollama.service.d"
-OLLAMA_DROPIN = f"{OLLAMA_DROPIN_DIR}/skorpion-env.conf"
-OLLAMA_DROPIN_TEXT = (
-    "[Service]\n"
-    'Environment="OLLAMA_ORIGINS=*"\n'
-    f"Environment=OLLAMA_HOST=127.0.0.1:{OLLAMA_PORT}\n"
-    "Environment=OLLAMA_MODELS=/usr/share/ollama/.ollama/models\n"
-)
-# What Ollama's install.sh puts on the system (removed by Setup → Ollama → uninstall)
-OLLAMA_FILES = ["/usr/local/bin/ollama", "/usr/bin/ollama", "/etc/systemd/system/ollama.service",
-                "/etc/systemd/system/default.target.wants/ollama.service"]
-OLLAMA_DIRS = ["/usr/local/lib/ollama", "/usr/lib/ollama", OLLAMA_DROPIN_DIR]
-OLLAMA_HOME = "/usr/share/ollama"   # user 'ollama' and the downloaded models
+SUITE_SETTINGS_FILE = CONFIG_HOME / "skorpion-suite" / "settings.json"  # the choices of the apps
+# when Colibrì's scan has no advice
+NO_ADVICE = "No model of the catalog runs on this computer: look for a small one by name, or use another PC."
 
 SKAI_GROUP = "skai"                 # created by sk_notes; its members' apps may write SKAI_ Memory
 SKAIFOX_PACKAGE = "skaifox-memory"  # SKAI_ Memory host of SKAI for Firefox
@@ -249,34 +233,10 @@ SKAIFOX_FILE_FILTER = {
 EMBED_MODELS = [
     ("all-minilm", "all-MiniLM  ·  23M  ·  ~46 MB  ·  light, English only"),
     ("nomic-embed-text", "Nomic Embed Text  ·  137M  ·  ~274 MB  ·  balanced, best in English"),
-    ("embeddinggemma", "EmbeddingGemma  ·  300M  ·  ~620 MB  ·  recommended, multilingual"),
+    ("embeddinggemma", "EmbeddingGemma  ·  300M  ·  ~334 MB  ·  recommended, multilingual"),
     ("mxbai-embed-large", "mxbai Embed Large  ·  335M  ·  ~670 MB  ·  advanced, English"),
     ("bge-m3", "BGE-M3  ·  567M  ·  ~1.2 GB  ·  maximum quality, multilingual"),
 ]
-REGISTRY_URL = "https://registry.ollama.ai/v2"
-
-# Same family and texts as the SKAI setup wizard:
-# (ollama_tag, display_name, size, badge, description, hw_requirements)
-MODELS = [
-    ("qwen2.5:3b", "Qwen 2.5  ·  3B", "~2 GB", "LIGHT",
-     "Compact 3-billion-parameter model. Great for machines with limited resources: "
-     "responds quickly even without a dedicated GPU. Suited to summaries, simple Q&A "
-     "and basic text assistance. Lower quality on complex reasoning.",
-     "RAM: 6 GB+  |  GPU: optional  |  Modern CPU sufficient"),
-    ("qwen2.5:7b", "Qwen 2.5  ·  7B", "~4.7 GB", "BALANCED",
-     "The balance point of the family: good quality on coding, text analysis and "
-     "multi-turn dialogue without professional hardware. A good choice for recent laptops.",
-     "RAM: 10 GB+  |  GPU: 6 GB VRAM (optional, improves speed)"),
-    ("qwen2.5:14b", "Qwen 2.5  ·  14B", "~9 GB", "RECOMMENDED",
-     "SKAI's default model: solid reasoning, reliable code and advanced contextual "
-     "understanding, while still running on mid-range desktops.",
-     "RAM: 16 GB+  |  GPU: 8 GB VRAM recommended  |  CPU: 6+ cores"),
-    ("qwen2.5:32b", "Qwen 2.5  ·  32B", "~20 GB", "ADVANCED",
-     "Close to large cloud models: multi-step reasoning, math, complex code and long "
-     "documents. Needs dedicated hardware, not suited to laptops or entry-level PCs.",
-     "RAM: 32 GB+  |  GPU: 16-24 GB VRAM  |  CPU: 8+ cores"),
-]
-# Bigger models (qwen2.5:72b…) are not among the default cards: they can still be found by name.
 # One name and colour per tier; the embedding models have one more tier than the text models.
 TIERS = ["LIGHT", "BALANCED", "RECOMMENDED", "ADVANCED", "MAXIMUM QUALITY"]
 BADGE_IDS = ["badge_light", "badge_balanced", "badge_default", "badge_advanced", "badge_max"]
@@ -301,13 +261,13 @@ def human_size(n) -> str:
         return "unknown size"
     n = float(n)
     for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024 or unit == "TB":
+        if n < 1000 or unit == "TB":
             return f"{n:.0f} {unit}" if unit in ("B", "KB", "MB") else f"{n:.1f} {unit}"
-        n /= 1024
+        n /= 1000
 
 
 def full_name(name: str) -> str:
-    """'qwen2.5' -> 'qwen2.5:latest' (how Ollama lists it)."""
+    """'qwen2.5' -> 'qwen2.5:latest' (how the engine lists it)."""
     name = name.strip()
     return name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
 
@@ -357,31 +317,20 @@ def unit_value(prop, unit, user=False):
     return out.strip() if rc == 0 else ""
 
 
-def ollama_unit_exists() -> bool:
-    return unit_value("LoadState", OLLAMA_UNIT) == "loaded"
+def engine_installed() -> bool:
+    return skai_engine.installed() and skai_engine.unit_file().exists()
 
 
-def ollama_installed() -> bool:
-    return shutil.which("ollama") is not None or ollama_unit_exists()
+def engine_active() -> bool:
+    return systemctl("is-active", ENGINE_UNIT, user=True)[1] == "active"
 
 
-def ollama_active() -> bool:
-    return systemctl("is-active", OLLAMA_UNIT)[1] == "active"
-
-
-def ollama_enabled() -> bool:
-    return systemctl("is-enabled", OLLAMA_UNIT)[1] == "enabled"
+def engine_enabled() -> bool:
+    return systemctl("is-enabled", ENGINE_UNIT, user=True)[1] == "enabled"
 
 
 def remote_running() -> bool:
     return systemctl("is-active", REMOTE_UNIT, user=True)[1] == "active"
-
-
-def user_ollama_pids():
-    """`ollama serve` started by this user (the wizard's fallback when the
-    systemd service could not start)."""
-    rc, out = run(["pgrep", "-u", str(os.getuid()), "-x", "ollama"])
-    return [int(p) for p in out.split()] if rc == 0 else []
 
 
 def api_version(base, timeout=4):
@@ -416,22 +365,6 @@ def save_suite_settings(data):
     tmp = SUITE_SETTINGS_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, SUITE_SETTINGS_FILE)
-
-
-def write_suite_settings(models):
-    """~/.config/skorpion-suite/settings.json, keys ollama_host and ollama_model. The host stays this
-    computer's Ollama port also with a remote PC (skai_remote.py forwards it); ollama_model is the
-    automatic chat model (most parameters), kept for app versions older than the per-app choice,
-    "" when there is none. Other keys are kept; the file is only written when something changes.
-    Returns the model name written."""
-    best = best_model(models)
-    model = best["name"] if best else ""
-    data = skai_settings.read_settings()
-    if data.get("ollama_host") == SUITE_OLLAMA_HOST and data.get("ollama_model") == model:
-        return model
-    data.update({"ollama_host": SUITE_OLLAMA_HOST, "ollama_model": model})
-    save_suite_settings(data)
-    return model
 
 
 def set_app_choice(app_id, key, value):
@@ -520,7 +453,7 @@ def write_managed_storage(apps, settings):
             "description": "SKAI settings written by SKAI Manager",
             "type": "storage",
             "data": {"skai_enabled": cfg["enabled"], "chat_model": cfg["chat_model"],
-                     "embed_model": cfg["embed_model"], "ollama_host": cfg["host"]},
+                     "embed_model": cfg["embed_model"], "host": cfg["host"]},
         }, indent=2) + "\n"
         for folder in ms.get("dirs") or []:
             try:
@@ -537,15 +470,6 @@ def write_managed_storage(apps, settings):
             except OSError as e:
                 print(f"skai_manager: managed storage for {ext} not written in {folder}: {e}",
                       file=sys.stderr)
-
-
-def ollama_cli_version():
-    """Version of the installed ollama program ('' when missing), also while the service is off."""
-    if not shutil.which("ollama"):
-        return ""
-    _rc, out = run(["ollama", "--version"], timeout=10)
-    m = re.search(r"(\d+\.\d+[\w.+-]*)\s*$", out.splitlines()[-1] if out else "")
-    return m.group(1) if m else ""
 
 
 def group_state():
@@ -597,12 +521,15 @@ def skaifox_state():
 def read_state():
     """Everything the window shows, read in one go (worker thread)."""
     st = {
-        "installed": ollama_installed(),
-        "unit": ollama_unit_exists(),
+        "installed": engine_installed(),
+        "problem": skai_engine.problem(),
+        "engine_version": skai_engine.program_version(),
+        "taken": port_taken(),
+        "shared": skai_engine.shared(),
+        "scan": skai_engine.last_scan(),
         "remote_cfg": load_remote(),
         "remote_on": remote_running(),
         "api": False, "version": None, "models": [], "error": "",
-        "cli_version": ollama_cli_version(),
         "group": group_state(),
         "skaifox": skaifox_state(),
         "vision": skai_vision.installed(),
@@ -614,25 +541,17 @@ def read_state():
     except Exception as e:
         print(f"skai_manager: apps not read: {e}", file=sys.stderr)
         st["apps"], st["settings"] = [], {}
-    st["active"] = st["unit"] and ollama_active()
-    st["enabled"] = st["unit"] and ollama_enabled()
-    st["user_serve"] = bool(user_ollama_pids())
     try:
         st["version"] = api_version(LOCAL_URL)
-        st["api"] = True
-        st["models"] = api_models(LOCAL_URL)
+        st["api"] = st["remote_on"] or engine_up()      # not another program on that port
+        st["models"] = api_models(LOCAL_URL) if st["api"] else []
     except Exception as e:
         st["error"] = str(e)
-        return st
-    try:  # a new download, a removal or a remote PC changes the automatic model
-        write_suite_settings(st["models"])
-    except Exception as e:
-        print(f"skai_manager: {SUITE_SETTINGS_FILE} not written: {e}", file=sys.stderr)
     return st
 
 
 def read_apps_state():
-    """The apps and their choices (cheap: also read when Ollama is off). Also refreshes the
+    """The apps and their choices (cheap: also read when the engine is off). Also refreshes the
     managed storage of the browser extensions."""
     apps = load_apps()
     settings = skai_settings.read_settings()
@@ -646,10 +565,10 @@ def parse_endpoint(text):
     if not t:
         raise ValueError("Write the IP address or the name of the other computer.")
     if t.lower().startswith("https://"):
-        raise ValueError("HTTPS addresses are not supported: use the plain Ollama "
+        raise ValueError("HTTPS addresses are not supported: use the plain "
                          "address of the other computer (http, usually port 11434).")
     t = re.sub(r"^http://", "", t, flags=re.I).split("/", 1)[0]
-    port = OLLAMA_PORT
+    port = ENGINE_PORT
     m = re.fullmatch(r"\[([0-9a-fA-F:.]+)\](?::(\d+))?", t)
     if m:
         host, port = m.group(1), int(m.group(2) or port)
@@ -678,121 +597,14 @@ def endpoint_url(host, port):
     return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
 
 
-def library_index():
-    """Every model of the Ollama library (ollama.com/library, one page), for the suggestions
-    under the model name fields: [{"name", "desc", "sizes", "caps"}]."""
-    r = requests.get(f"{LIBRARY_URL}/library", timeout=20, headers={"User-Agent": "skai-manager"})
-    r.raise_for_status()
-    return _parse_library(r.text)
-
-
-def rank_models(index, text, n=8):
-    """The n entries of library_index() (names, and name:version) most similar to text, best
-    first: [(completion, entry)]. Exact, then beginning, then beginning of a part (after - . : /),
-    then contained, then letters in order, then close spelling."""
-    q = text.strip().lower()
-    if not q:
-        return []
-    scored = []
-    for entry in index:
-        name = entry["name"]
-        for cand in [name] + [f"{name}:{s}" for s in entry["sizes"]]:
-            c = cand.lower()
-            if c == q:
-                tier = 0
-            elif c.startswith(q):
-                tier = 1
-            elif any(part.startswith(q) for part in re.split(r"[-.:/_]", c)):
-                tier = 2
-            elif q in c:
-                tier = 3
-            elif _in_order(q, c):
-                tier = 4
-            elif difflib.SequenceMatcher(None, q, c[:len(q) + 2]).ratio() >= 0.6:
-                tier = 5
-            else:
-                continue
-            if ":" in cand and ":" not in q:
-                tier += 0.5          # a name before its versions, until the user writes ':'
-            scored.append((tier, len(cand), cand, entry))
-    scored.sort(key=lambda t: t[:3])
-    return [(cand, entry) for _t, _l, cand, entry in scored[:n]]
-
-
-def library_entry(name):
-    """The entry of the Ollama library (from the suggestion list, once downloaded) called exactly
-    `name`, or None (not downloaded yet, a name with ':' or not in the library)."""
-    index = ModelCompleter.index
-    n = name.strip().lower()
-    if not index or not n or ":" in n:
-        return None
-    return next((e for e in index if e["name"].lower() == n), None)
-
-
-def library_versions(name):
-    """The versions (e.g. 1b, 3b, 8b) of the library model `name`; [] when unknown."""
-    entry = library_entry(name)
-    return list(entry["sizes"]) if entry else []
-
-
-def _in_order(q, c):
-    """The letters of q appear in c in the same order ('lma' in 'llama3.1')."""
-    it = iter(c)
-    return all(ch in it for ch in q)
-
-
-def _parse_library(page):
-    results, seen = [], set()
-    for m in re.finditer(r'<a href="/library/([\w.\-]+)"(.*?)</a>', page, re.S):
-        name, block = m.group(1), m.group(2)
-        if name in seen:
-            continue
-        seen.add(name)
-        desc = re.search(r"<p[^>]*line-clamp[^>]*>(.*?)</p>", block, re.S)
-        desc = html.unescape(re.sub(r"<[^>]+>", "", desc.group(1))).strip() if desc else ""
-        sizes = [html.unescape(s).strip() for s in
-                 re.findall(r"bg-\[#ddf4ff\][^>]*>([^<]+)</span>", block)]
-        sizes = [s for s in sizes if "cloud" not in s.lower()]
-        caps = [html.unescape(s).strip() for s in
-                re.findall(r"bg-indigo-50[^>]*>([^<]+)</span>", block)]
-        results.append({"name": name, "desc": desc, "sizes": sizes, "caps": caps})
-    return results
-
-
-def manifest_size(name):
-    """(exists, size in bytes) of a model in the Ollama registry.
-    exists is None when the registry can't tell (e.g. hf.co/... models)."""
-    model, _, tag = full_name(name).rpartition(":")
-    parts = model.split("/")
-    if len(parts) > 2 or (len(parts) == 2 and "." in parts[0]):
-        return None, None      # another registry (hf.co/...): Ollama checks it itself
-    path = model if len(parts) == 2 else f"library/{model}"
-    r = requests.get(f"{REGISTRY_URL}/{path}/manifests/{tag}", timeout=15, headers={
-        "Accept": "application/vnd.docker.distribution.manifest.v2+json"})
-    if r.status_code == 404:
-        return False, None
-    r.raise_for_status()
-    data = r.json()
-    layers = data.get("layers", [])
-    return True, sum(int(layer.get("size", 0)) for layer in layers) or None
-
-
-def _lookup(name):
-    """manifest_size(), with a plain message when ollama.com can't be reached."""
+def free_space():
+    path = skai_engine.data_dir()
+    while not path.exists():
+        path = path.parent
     try:
-        return manifest_size(name)
-    except requests.RequestException:
-        raise RuntimeError("No Internet connection: ollama.com can't be reached, so the model "
-                           "can't be checked or downloaded.")
-
-
-def free_space(path=MODELS_DIR):
-    for p in (path, os.path.dirname(path), "/usr/share", "/"):
-        try:
-            return shutil.disk_usage(p).free
-        except OSError:
-            continue
-    return None
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
 
 
 def run_sudo(password, *argv, timeout=90):
@@ -822,7 +634,7 @@ def wait_for(check, seconds, step=0.5):
     return False
 
 
-def port_free(port=OLLAMA_PORT) -> bool:
+def port_free(port=ENGINE_PORT) -> bool:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -842,41 +654,34 @@ def api_up() -> bool:
         return False
 
 
+def engine_up() -> bool:
+    """Whether it is SKAI's own engine that answers on the port, and not another program."""
+    try:
+        return requests.get(f"{LOCAL_URL}/api/version", timeout=2).json().get("engine") == "skai"
+    except Exception:
+        return False
+
+
+def port_taken() -> bool:
+    """Another program answers where the engine has to (the AI service of an older Skorpion OS, for example)."""
+    return not port_free() and not engine_up() and not remote_running()
+
+
 # ── jobs: functions run by Job (first argument = the Job) ─────────────────
 
 def job_pull(job, name):
+    """name: as skai_engine.pull() takes it. Returns the name of the installed model."""
     job.report(None, f"Starting the download of {name}…")
-    with requests.post(f"{LOCAL_URL}/api/pull", json={"model": name, "name": name,
-                                                       "stream": True},
-                       stream=True, timeout=(5, 900)) as r:
-        job.response = r
-        if r.status_code != 200:
-            try:
-                msg = r.json().get("error", r.text)
-            except Exception:
-                msg = r.text
-            raise RuntimeError(msg or f"HTTP {r.status_code}")
-        for line in r.iter_lines():
-            if job.cancelled:
-                raise Cancelled()
-            if not line:
-                continue
-            data = json.loads(line)
-            if data.get("error"):
-                raise RuntimeError(data["error"])
-            status = data.get("status", "")
-            total, done = data.get("total"), data.get("completed")
-            if status == "success":
-                job.report(100, f"{name} downloaded.")
-                return name
-            if total and done is not None and total > 1_000_000:
-                job.report(int(done * 100 / total),
-                           f"Downloading {name}: {human_size(done)} of {human_size(total)}")
-            elif status:
-                job.report(None, status[:1].upper() + status[1:] + "…")
-    if job.cancelled:
+    try:
+        return full_name(skai_engine.pull(name, job.report, lambda: job.cancelled))
+    except InterruptedError:
         raise Cancelled()
-    raise RuntimeError("The download stopped before it was complete.")
+
+
+def job_scan(job):
+    """Colibrì looks at this computer and says which models suit it."""
+    job.report(None, f"{ENGINE} is looking at this computer…")
+    return skai_engine.scan()
 
 
 def job_vision_install(job, password=None):
@@ -938,42 +743,41 @@ def job_delete(job, names):
     return names
 
 
-def job_service(job, turn_on, password):
-    if turn_on:
-        job.report(None, "Starting Ollama…")
-        if ollama_unit_exists():
-            rc, out = run_sudo(password, "systemctl", "enable", "--now", OLLAMA_UNIT)
-            if rc != 0:
-                raise RuntimeError(f"systemctl enable --now ollama failed:\n{out}")
-        elif shutil.which("ollama"):
-            subprocess.Popen(["ollama", "serve"], start_new_session=True,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            raise RuntimeError("Ollama is not installed.")
-        if not wait_for(api_up, 30):
-            raise RuntimeError("Ollama was started but does not answer yet. "
-                               "Wait a little and press Refresh.")
-        return True
-    job.report(None, "Turning Ollama off…")
-    if ollama_unit_exists() and (ollama_active() or ollama_enabled()):
-        rc, out = run_sudo(password, "systemctl", "disable", "--now", OLLAMA_UNIT)
-        if rc != 0:
-            raise RuntimeError(f"systemctl disable --now ollama failed:\n{out}")
-    for pid in user_ollama_pids():
-        try:
-            os.kill(pid, 15)
-        except OSError:
-            pass
-    if not wait_for(lambda: not api_up(), 15):
-        raise RuntimeError("Ollama is still answering: it was started in some other way.")
-    return False
+def write_engine_unit():
+    path, text = skai_engine.unit_file(), skai_engine.unit_text()
+    if not path.exists() or path.read_text(encoding="utf-8") != text:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        systemctl("daemon-reload", user=True)
+
+
+def job_service(job, turn_on):
+    if not turn_on:
+        job.report(None, "Turning the AI engine off…")
+        rc, out = systemctl("disable", "--now", ENGINE_UNIT, user=True)
+        if rc != 0 or not wait_for(lambda: not engine_up(), 15):
+            raise RuntimeError("The AI engine did not stop" + (f":\n{out}" if out else "."))
+        return False
+    if not skai_engine.installed():
+        raise RuntimeError(f"{ENGINE} is not installed.")
+    if port_taken():
+        raise RuntimeError(f"Another program answers on the port {ENGINE_PORT} of this computer, where the AI engine "
+                           "has to. SKAI Manager → SETUP → INSTALL finds it and can turn it off.")
+    job.report(None, "Starting the AI engine…")
+    write_engine_unit()
+    rc, out = systemctl("enable", ENGINE_UNIT, user=True)
+    if rc == 0:
+        rc, out = systemctl("restart", ENGINE_UNIT, user=True)     # also after an update of its file
+    if rc != 0 or not wait_for(engine_up, 30):
+        raise RuntimeError("The AI engine did not start" + (f":\n{out}" if out else "."))
+    return True
 
 
 def write_remote_unit():
     USER_UNIT_FILE.parent.mkdir(parents=True, exist_ok=True)
     USER_UNIT_FILE.write_text(
         "[Unit]\n"
-        "Description=SKAI remote link (127.0.0.1:11434 -> the Ollama of another computer)\n"
+        "Description=SKAI remote link (127.0.0.1:11434 -> the AI of another computer)\n"
         "After=network-online.target\n\n"
         "[Service]\n"
         f"ExecStart={sys.executable} {REMOTE_SCRIPT}\n"
@@ -990,35 +794,30 @@ def job_test_remote(job, host, port):
         version = api_version(base, timeout=6)
     except requests.exceptions.ConnectionError:
         raise RuntimeError(f"Nothing answers on {host}:{port}. Check the address, that "
-                           "Ollama runs there listening on the network "
-                           "(OLLAMA_HOST=0.0.0.0) and that its firewall lets the port through.")
+                           "the other computer shares its AI (SKAI Manager → REMOTE PC on that computer) and "
+                           "that its firewall lets the port through.")
     except requests.exceptions.Timeout:
         raise RuntimeError(f"{host}:{port} does not answer (timeout).")
     except Exception:
-        raise RuntimeError(f"{host}:{port} answers, but it is not an Ollama server.")
+        raise RuntimeError(f"{host}:{port} answers, but it is not an AI server SKAI can use.")
     return {"version": version, "models": api_models(base, timeout=10)}
 
 
-def job_connect(job, host, port, password):
-    was_enabled = ollama_unit_exists() and (ollama_enabled() or ollama_active())
+def job_connect(job, host, port):
+    was_enabled = engine_installed() and (engine_enabled() or engine_active())
     cfg = load_remote()
     if not cfg.get("connected"):
         cfg["local_was_enabled"] = was_enabled
     save_remote(cfg)
     try:
         if was_enabled:
-            job.report(None, "Turning the local Ollama off…")
-            rc, out = run_sudo(password, "systemctl", "disable", "--now", OLLAMA_UNIT)
+            job.report(None, "Turning the local AI engine off…")
+            rc, out = systemctl("disable", "--now", ENGINE_UNIT, user=True)
             if rc != 0:
-                raise RuntimeError(f"Could not turn the local Ollama off:\n{out}")
-        for pid in user_ollama_pids():
-            try:
-                os.kill(pid, 15)
-            except OSError:
-                pass
+                raise RuntimeError(f"Could not turn the local AI engine off:\n{out}")
         systemctl("stop", REMOTE_UNIT, user=True)
         if not wait_for(port_free, 15):
-            raise RuntimeError(f"Port {OLLAMA_PORT} is still busy on this computer.")
+            raise RuntimeError(f"Port {ENGINE_PORT} is still busy on this computer: another program answers there.")
         job.report(None, f"Linking this computer to {host}:{port}…")
         cfg.update({"host": host, "port": port, "connected": True})
         save_remote(cfg)
@@ -1030,28 +829,36 @@ def job_connect(job, host, port, password):
                                + (f":\n{out}" if out else "."))
     except Exception:
         try:
-            job_disconnect(job, password)   # put the local Ollama back
+            job_disconnect(job)   # put the local engine back
         except Exception:
             pass
         raise
     return True
 
 
-def job_disconnect(job, password):
+def job_disconnect(job):
     job.report(None, "Removing the link to the other computer…")
     systemctl("disable", "--now", REMOTE_UNIT, user=True)
     cfg = load_remote()
     restore = cfg.get("local_was_enabled", True)
     cfg["connected"] = False
     save_remote(cfg)
-    if restore and ollama_unit_exists():
-        job.report(None, "Turning the local Ollama back on…")
+    if restore and engine_installed():
+        job.report(None, "Turning the local AI engine back on…")
         wait_for(port_free, 10)
-        rc, out = run_sudo(password, "systemctl", "enable", "--now", OLLAMA_UNIT)
-        if rc != 0:
-            raise RuntimeError(f"The link is removed, but the local Ollama did not start:\n{out}")
-        wait_for(api_up, 30)
+        try:
+            job_service(job, True)
+        except RuntimeError as e:
+            raise RuntimeError(f"The link is removed, but: {e}")
     return True
+
+
+def job_share(job, on):
+    """Whether the other computers of the network may use the AI of this one."""
+    skai_engine.set_shared(on)
+    if engine_active():
+        job_service(job, True)
+    return on
 
 
 # ── jobs of the Setup tab: what the setup wizard installs ─────────────────
@@ -1101,76 +908,58 @@ def sudo_write(password, path, text, mode="644"):
             pass
 
 
-def job_install_ollama(job, password):
-    """Same steps as the setup wizard: Ollama's install.sh (also updates/replaces an installed
-    Ollama), the Skorpion systemd drop-in, the service on. The models already downloaded stay."""
-    job.report(None, "Downloading Ollama's install script…")
+def job_find_port(_job, password):
+    """The service that answers on the engine's port: (unit, whether it is one of the user's)."""
+    rc, out = run_sudo(password, "ss", "-ltnpH", f"sport = :{ENGINE_PORT}")
+    found = re.search(r'"([^"]+)",pid=(\d+)', out) if rc == 0 else None
+    if not found:
+        raise RuntimeError(f"Another program uses the port {ENGINE_PORT}, and it was not possible to find out which one.")
+    program, pid = found.groups()
     try:
-        r = requests.get(OLLAMA_INSTALL_URL, timeout=30)
-        r.raise_for_status()
-    except Exception as e:
-        raise RuntimeError(f"Could not download {OLLAMA_INSTALL_URL}: check the Internet "
-                           f"connection and try again.\n\n{e}")
-    fd, script = tempfile.mkstemp(prefix="ollama-install-", suffix=".sh")
+        group = pathlib.Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8").strip().splitlines()[-1]
+    except (OSError, IndexError):
+        group = ""
+    unit = group.rsplit("/", 1)[-1]
+    if not unit.endswith(".service"):
+        raise RuntimeError(f"The program “{program}” (process {pid}) uses the port {ENGINE_PORT}: close it, then try again.")
+    return unit, "/user@" in group
+
+
+def job_free_port(job, password, unit, of_user):
+    """Turns that service off for good. Its files stay."""
+    job.report(None, f"Turning {unit} off…")
+    rc, out = systemctl("disable", "--now", unit, user=True) if of_user else \
+        run_sudo(password, "systemctl", "disable", "--now", unit)
+    if rc != 0 or not wait_for(port_free, 15):
+        raise RuntimeError(f"{unit} still uses the port {ENGINE_PORT}" + (f":\n{out}" if out else "."))
+
+
+def job_install_programs(job, again=False):
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(r.text)
-        os.chmod(script, 0o755)
-        job.report(None, "Installing Ollama (this downloads about 1-2 GB)…")
-        rc, out = run_stream(job, ["sudo", "sh", script], password)
-        if rc != 0:
-            raise RuntimeError(f"Ollama's install script failed (exit {rc}):\n{out}")
-    finally:
-        try:
-            os.remove(script)
-        except OSError:
-            pass
-    job.report(None, "Configuring the Ollama service…")
-    run_sudo(password, "rm", "-f", f"{OLLAMA_DROPIN_DIR}/override.conf")  # the installer's, all comments
-    rc, out = sudo_write(password, OLLAMA_DROPIN, OLLAMA_DROPIN_TEXT)
-    if rc != 0:
-        raise RuntimeError(f"Could not write {OLLAMA_DROPIN}:\n{out}")
-    run_sudo(password, "mkdir", "-p", MODELS_DIR)
-    run_sudo(password, "chown", "-R", "ollama:ollama", f"{OLLAMA_HOME}/.ollama")
-    run_sudo(password, "systemctl", "daemon-reload")
-    rc, out = run_sudo(password, "systemctl", "enable", "--now", OLLAMA_UNIT)
-    if rc != 0:
-        raise RuntimeError(f"Ollama is installed, but its service did not start:\n{out}")
-    job.report(None, "Waiting for Ollama…")
-    if not wait_for(api_up, 60):
-        raise RuntimeError("Ollama is installed but does not answer yet. Wait a little and "
-                           "press Refresh.")
+        skai_engine.install(job.report, lambda: job.cancelled, again)
+    except InterruptedError:
+        raise Cancelled()
+
+
+def job_install_engine(job, again=False):
+    """Colibrì and llama.cpp (also over older ones), then the service and the scan of this computer. The models
+    already downloaded stay."""
+    job_install_programs(job, again)
+    job_service(job, True)
+    try:
+        job_scan(job)
+    except skai_engine.EngineError as e:        # the models can still be found by name
+        log(f"Scan failed: {e}", "WARN")
     return True
 
 
-def job_uninstall_ollama(job, password, delete_models):
-    """Removes Ollama as installed by its install.sh. With delete_models also the downloaded
-    models and the user 'ollama' (/usr/share/ollama)."""
-    job.report(None, "Stopping Ollama…")
-    if ollama_unit_exists():
-        run_sudo(password, "systemctl", "disable", "--now", OLLAMA_UNIT)
-    for pid in user_ollama_pids():
-        try:
-            os.kill(pid, 15)
-        except OSError:
-            pass
-    job.report(None, "Removing the Ollama files…")
-    rc, out = run_sudo(password, "rm", "-rf", "--", *OLLAMA_FILES, *OLLAMA_DIRS)
-    if rc != 0:
-        raise RuntimeError(f"Could not remove the Ollama files:\n{out}")
-    if delete_models:
-        job.report(None, "Removing the downloaded models…")
-        run_sudo(password, "rm", "-rf", "--", OLLAMA_HOME)
-        run_sudo(password, "userdel", "ollama")
-        run_sudo(password, "groupdel", "ollama")
-    run_sudo(password, "systemctl", "daemon-reload")
-    try:
-        write_suite_settings([])  # no model: the apps show "AI unavailable"
-    except Exception:
-        pass
-    if shutil.which("ollama"):
-        raise RuntimeError(f"An ollama program is still at {shutil.which('ollama')}: it was not "
-                           "installed by Ollama's install script, remove it with its package manager.")
+def job_uninstall_engine(job, delete_models):
+    job.report(None, "Stopping the AI engine…")
+    systemctl("disable", "--now", ENGINE_UNIT, user=True)
+    skai_engine.unit_file().unlink(missing_ok=True)
+    systemctl("daemon-reload", user=True)
+    job.report(None, f"Removing {ENGINE}…")
+    skai_engine.uninstall(delete_models)
     return True
 
 
@@ -1325,18 +1114,18 @@ class Job(QtCore.QThread):
 
 
 class ModelCompleter(QtCore.QObject):
-    """Search-engine style suggestions for a model name field (SKAI Manager and the setup wizard):
-    while the user types, a short list of the Ollama library models most similar to the text opens
-    under the field; the arrows or the mouse choose one, Enter or a click takes it (signal picked).
-    The library list is downloaded once, in the background, and shared by every field."""
+    """Search-engine style suggestions for a model field (SKAI Manager and the setup wizard): a moment after
+    the user stops typing, the models of Hugging Face that Colibrì can run open under the field; the arrows
+    or the mouse choose one, Enter or a click takes it (signal picked: owner/repository)."""
     picked = Signal(str)
-    index = None                 # library_index(), once downloaded
-    _job = None                  # the download (kept referenced while its thread runs)
-    _tried = 0.0                 # when the last download started (no retry storm when offline)
+    status = Signal(str)         # what to write under the field
+    WAIT = 400                   # ms after the last key
 
     def __init__(self, edit, rows=8):
         super().__init__(edit)
         self.edit, self.rows = edit, rows
+        self.jobs = set()        # kept referenced while their threads run
+        self.timer = QtCore.QTimer(self, singleShot=True, interval=self.WAIT, timeout=self.search)
         self.model = QtGui.QStandardItemModel(self)
         self.completer = QtWidgets.QCompleter(self)
         self.completer.setModel(self.model)
@@ -1346,10 +1135,9 @@ class ModelCompleter(QtCore.QObject):
         self.completer.setMaxVisibleItems(rows)
         self.completer.activated[str].connect(self._activated)
         self.completer.highlighted[str].connect(edit.setText)        # arrows: the name goes in the field
-        edit.textEdited.connect(self._suggest)
+        edit.textEdited.connect(self._typed)
         self._enter = False      # the choice came with Enter: the field's own Enter then searches
         self.completer.popup().installEventFilter(self)   # runs before QCompleter's own filter
-        self._load()
 
     def eventFilter(self, obj, event):
         if event.type() == QtCore.QEvent.Type.KeyPress and \
@@ -1357,37 +1145,55 @@ class ModelCompleter(QtCore.QObject):
             self._enter = True
         return False
 
-    def _load(self):
-        job = ModelCompleter._job
-        if ModelCompleter.index is None and (job is None or not job.isRunning()) \
-                and time.time() - ModelCompleter._tried > 60:
-            ModelCompleter._tried = time.time()
-            job = ModelCompleter._job = Job(lambda _job: library_index())
-            job.start()
-        if job is not None and job.isRunning():
-            job.done.connect(self._loaded)
+    def _typed(self, text):
+        self.status.emit("")
+        if len(text.strip()) < 2:
+            self.timer.stop()
+            self.completer.popup().hide()
+        else:
+            self.timer.start()
+
+    def search(self):
+        """Looks for what is in the field."""
+        self.timer.stop()
+        text, found = self.edit.text().strip(), skai_engine.last_scan()
+        if not text:
+            return
+        if not found.get("archs"):
+            self.status.emit(f"{ENGINE} has to look at this computer first.")
+            return
+        self.status.emit("Searching Hugging Face…")
+        self.jobs = {job for job in self.jobs if not job.isFinished()}
+        job = Job(lambda _job: (text, skai_engine.search(text, found["archs"], found.get("ram") or 0, self.rows)))
+        self.jobs.add(job)
+        job.done.connect(self._found)               # slots, not lambdas: those would run in the job's thread
+        job.failed.connect(self._failed)
+        job.start()
+
+    @QtCore.Slot(str)
+    def _failed(self, _message):
+        self.status.emit("Hugging Face can't be reached: check the Internet connection.")
 
     @QtCore.Slot(object)
-    def _loaded(self, index):
-        ModelCompleter.index = index
-        if self.edit.hasFocus() and self.edit.text().strip():
-            self._suggest(self.edit.text())
-
-    def _suggest(self, text):
-        if ModelCompleter.index is None:
-            self._load()             # no list yet (offline?): the SEARCH button still works
+    def _found(self, answer):
+        text, models = answer
+        if self.edit.text().strip() != text:        # the user went on typing
             return
-        found = rank_models(ModelCompleter.index, text, self.rows)
         self.model.clear()
-        for cand, entry in found:
-            extra = ([" ".join(entry["sizes"])] if ":" not in cand and entry["sizes"] else []) \
-                + ([", ".join(entry["caps"])] if entry["caps"] else [])
-            item = QtGui.QStandardItem("   ·   ".join([cand] + extra))
-            item.setData(cand, Qt.ItemDataRole.UserRole)
-            self.model.appendRow(item)
         popup = self.completer.popup()
-        if not found:
+        if not models:
             popup.hide()
+            self.status.emit(f"Nothing that {ENGINE} can run was found for “{text}”.")
+            return
+        self.status.emit("")
+        for m in models:
+            extra = [m["params"]] if m["params"] else []
+            if m["big"]:
+                extra.append("too big for the memory of this computer")
+            item = QtGui.QStandardItem("   ·   ".join([m["repo"]] + extra))
+            item.setData(m["repo"], Qt.ItemDataRole.UserRole)
+            self.model.appendRow(item)
+        if not self.edit.hasFocus():
             return
         c = PALETTES[skcommon.load_theme()]
         popup.setStyleSheet(
@@ -1403,6 +1209,19 @@ class ModelCompleter(QtCore.QObject):
             self._enter = False
             return
         self.picked.emit(text)
+
+
+def version_tip(v):
+    """What to know of a version of a model (skai_engine.versions) before downloading it."""
+    return f"{v['reason'][:1].upper()}{v['reason'][1:]}." + (
+        f"\n{skai_engine.speed_text(v)[:1].upper()}{skai_engine.speed_text(v)[1:]}." if v["fits"] else "")
+
+
+def card_tip(m):
+    """The same for a model of the scan."""
+    return "\n\n".join(filter(None, (m["about"], version_tip(m), f"RAM: {m['ram_min']} GB at least, "
+                                      f"{m['ram_good']} GB to run well",
+                                      f"License: {m['license']}" if m["license"] else "")))
 
 
 def stylesheet(theme):
@@ -1665,7 +1484,7 @@ class SkaiManager(QtWidgets.QWidget):
         stats = QtWidgets.QHBoxLayout()
         stats.setSpacing(10)
         self.stat_where = self._stat(stats, "AI RUNS ON")
-        self.stat_ollama = self._stat(stats, "OLLAMA")
+        self.stat_engine = self._stat(stats, "AI ENGINE")
         self.stat_model = self._stat(stats, "AUTOMATIC MODEL")
         root.addLayout(stats)
 
@@ -1676,7 +1495,7 @@ class SkaiManager(QtWidgets.QWidget):
         self.tabs.addTab(self._service_tab(), "ON / OFF")
         self.remote_index = self.tabs.addTab(self._remote_tab(), "REMOTE PC")
         self.setup_index = self.tabs.addTab(self._setup_tab(), "SETUP")
-        self._setup_shown = False     # opened by itself once when Ollama is missing
+        self._setup_shown = False     # opened by itself once when the engine is missing
         self.tabs.currentChanged.connect(lambda i: log(f"Tab: {self.tabs.tabText(i)}"))
         # the tabs, and on their right the LOG panel when it is open
         body = QtWidgets.QHBoxLayout()
@@ -1778,35 +1597,23 @@ class SkaiManager(QtWidgets.QWidget):
         lay.addWidget(note("ⓘ  " + MODELS_NOTE))
 
         lay.addSpacing(6)
-        lay.addWidget(label("SKAI'S DEFAULT MODELS", "section"))
-        grid = QtWidgets.QGridLayout()
-        grid.setSpacing(8)
+        head = QtWidgets.QHBoxLayout()
+        head.addWidget(label("BEST FOR THIS COMPUTER", "section"))
+        head.addStretch()
+        self.btn_scan = button("SCAN AGAIN", "theme", self.scan)
+        self.btn_scan.setToolTip(f"{ENGINE} measures the memory, the processor, the graphics card and the disk, "
+                                 "and chooses the models that suit them")
+        head.addWidget(self.btn_scan)
+        lay.addLayout(head)
+        self.scan_text = label("", "small", wrap=True)
+        lay.addWidget(self.scan_text)
         self.cards = {}
-        for i, (tag, name, size, badge, desc, hw) in enumerate(MODELS):
-            card = ClickFrame()
-            card.setObjectName("card")
-            card.setCursor(Qt.CursorShape.PointingHandCursor)
-            card.setToolTip(f"{desc}\n\n{hw}\n\nClick to download {tag}.")
-            cl = QtWidgets.QVBoxLayout(card)
-            cl.setContentsMargins(12, 10, 12, 10)
-            cl.setSpacing(4)
-            cl.addWidget(label(name, "modelName"))
-            b = label(badge, BADGE_IDS[i])
-            b.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            brow = QtWidgets.QHBoxLayout()
-            brow.addWidget(b)
-            brow.addStretch()
-            cl.addLayout(brow)
-            state = label(size, "small")
-            cl.addWidget(state)
-            card.state_label = state
-            card.size_text = size
-            card.clicked.connect(lambda t=tag: self.request_download(t))
-            grid.addWidget(card, 0, i)
-            self.cards[tag] = card
-        lay.addLayout(grid)
-        self.qwen_hint = label("Hover a card for details. Click it to download that model.", "small")
-        lay.addWidget(self.qwen_hint)
+        self.scan_cards = []                 # the names of the cards of the scan, among self.cards
+        self.scan_grid = QtWidgets.QGridLayout()
+        self.scan_grid.setSpacing(8)
+        lay.addLayout(self.scan_grid)
+        self.cards_hint = label("", "small", wrap=True)
+        lay.addWidget(self.cards_hint)
 
         lay.addSpacing(6)
         lay.addWidget(label("EMBEDDING MODELS  ·  SEARCH BY MEANING", "section"))
@@ -1817,31 +1624,16 @@ class SkaiManager(QtWidgets.QWidget):
         egrid = QtWidgets.QGridLayout()
         egrid.setSpacing(8)
         for i, (tag, text) in enumerate(EMBED_MODELS):
-            parts = [p.strip() for p in text.split("·")]
-            card = ClickFrame()
-            card.setObjectName("card")
-            card.setCursor(Qt.CursorShape.PointingHandCursor)
-            card.setToolTip(f"{text}\n\nClick to download {tag}.")
-            cl = QtWidgets.QVBoxLayout(card)
-            cl.setContentsMargins(12, 10, 12, 10)
-            cl.setSpacing(4)
-            cl.addWidget(label(parts[0], "modelName", wrap=True))
-            cl.addWidget(label("  ·  ".join(parts[1:2] + parts[3:]), "small", wrap=True))
-            size = parts[2] if len(parts) > 2 else ""
-            state = label(size, "small")
-            cl.addWidget(state)
-            card.state_label = state
-            card.size_text = size
-            card.clicked.connect(lambda t=tag: self.request_download(t))
-            egrid.addWidget(card, 0, i)
-            self.cards[tag] = card
+            name, params, size, about = [p.strip() for p in text.split("·")]
+            self._add_card(egrid, i, tag, name, TIERS[i], size, f"{params} parameters  ·  {about}",
+                           lambda t=tag, n=name: self.request_download(t, title=n))
         lay.addLayout(egrid)
 
         lay.addSpacing(6)
         lay.addWidget(label("VISION MODEL  ·  WHAT IS IN YOUR PHOTOS", "section"))
         lay.addWidget(label(
             "The gallery (sk_images) finds your photos and proposes albums by what they show. One model does it, "
-            "on this computer only and without Ollama. Click it to download it, or to remove it.",
+            "on this computer only and apart from the AI engine. Click it to download it, or to remove it.",
             "small", wrap=True))
         vrow = QtWidgets.QGridLayout()
         vrow.setSpacing(8)
@@ -1868,30 +1660,30 @@ class SkaiManager(QtWidgets.QWidget):
         lay.addWidget(self.btn_vision_old, alignment=Qt.AlignmentFlag.AlignLeft)
 
         lay.addSpacing(6)
-        lay.addWidget(label("FIND A MODEL BY NAME", "section"))
-        lay.addWidget(label("Any model of the Ollama library (ollama.com/library), e.g. "
-                            "llama3.2, mistral, gemma3, phi4, or an exact name such as "
-                            "qwen2.5:7b. Pick a suggestion with the arrows or the mouse, then Enter: "
-                            "a model with more versions shows them under the field (1b, 3b, 8b…), "
-                            "click the one to download.", "small", wrap=True))
+        lay.addWidget(label("FIND A MODEL ON HUGGING FACE", "section"))
+        lay.addWidget(label(f"Write a name (qwen3, mistral, coder…): the list shows the models {ENGINE} can run. Pick "
+                            "one with the arrows or the mouse, then Enter: its versions appear under the field, and "
+                            "★ marks the one that suits this computer best. Click a version to download it. These "
+                            "models are published by their authors on huggingface.co: SKAI does not check them.",
+                            "small", wrap=True))
         self.search_edit = QtWidgets.QLineEdit()
-        self.search_edit.setPlaceholderText("Model name…  (Enter to download it)")
+        self.search_edit.setPlaceholderText("Name of a model…")
         self.search_edit.returnPressed.connect(self.download_by_name)
-        self.search_edit.textEdited.connect(lambda _t: QtCore.QTimer.singleShot(0, self._check_list))
         self.search_edit.textEdited.connect(lambda _t: self.version_box.hide())
         self.suggest = ModelCompleter(self.search_edit)   # the suggestions are the only list
         self.suggest.picked.connect(lambda _name: self.download_by_name())
+        self.suggest.status.connect(lambda text: self.search_status.setText(text))
         lay.addWidget(self.search_edit)
         self.search_status = label("", "small", wrap=True)
         lay.addWidget(self.search_status)
-        # the versions of the chosen model, one button each (as in Skorpion OS 4.0)
+        # the versions of the chosen model, one button each
         self.version_box = QtWidgets.QWidget()
         vl = QtWidgets.QVBoxLayout(self.version_box)
         vl.setContentsMargins(0, 0, 0, 0)
         vl.setSpacing(6)
         self.version_title = label("", "muted", wrap=True)
         vl.addWidget(self.version_title)
-        self.version_row = QtWidgets.QHBoxLayout()
+        self.version_row = QtWidgets.QGridLayout()
         self.version_row.setSpacing(6)
         vl.addLayout(self.version_row)
         self.version_box.hide()
@@ -1904,7 +1696,7 @@ class SkaiManager(QtWidgets.QWidget):
         lay = QtWidgets.QVBoxLayout(page)
         lay.setContentsMargins(4, 18, 12, 8)
         lay.setSpacing(14)
-        lay.addWidget(label("LOCAL OLLAMA SERVICE", "section"))
+        lay.addWidget(label("AI ENGINE OF THIS COMPUTER", "section"))
         self.service_state = label("…", "bigState")
         lay.addWidget(self.service_state)
         self.service_text = label("", "muted", wrap=True)
@@ -1915,7 +1707,7 @@ class SkaiManager(QtWidgets.QWidget):
         row.addStretch()
         lay.addLayout(row)
         lay.addWidget(note(
-            "<b>Turn off</b> stops Ollama and frees the memory it uses: the models stay on "
+            f"<b>Turn off</b> stops {ENGINE} and frees the memory it uses: the models stay on "
             "disk and nothing has to be downloaded again. It stays off after a restart, until "
             "you turn it on here. While it is off the SKAI features of the Skorpion apps "
             "(launcher assistant, Firefox extension, AI sidebars) don't work.<br><br>"
@@ -1934,7 +1726,7 @@ class SkaiManager(QtWidgets.QWidget):
         row.addStretch()
         lay.addLayout(row)
         lay.addWidget(note(
-            "It is apart from Ollama and is not a service: the gallery loads it only while there are new "
+            "It is apart from the AI engine and is not a service: the gallery loads it only while there are new "
             "pictures to look at or you search, then frees the memory. <b>Turn off</b>: new pictures are not "
             "looked at. The model and what is already done stay."))
         lay.addStretch()
@@ -1948,11 +1740,10 @@ class SkaiManager(QtWidgets.QWidget):
         lay.addWidget(label("USE THE AI OF ANOTHER COMPUTER", "section"))
         lay.addWidget(note(
             "<b>⚠  FOR EXPERIENCED USERS — this requires technical knowledge.</b><br><br>"
-            "The other computer must run Ollama listening on the network "
-            "(<code>OLLAMA_HOST=0.0.0.0</code> in its service), with its firewall letting the "
-            "port through (11434 by default) and the model you want already downloaded there. "
-            "For the Firefox extension it also needs <code>OLLAMA_ORIGINS=*</code>.<br><br>"
-            "While connected, the local Ollama is turned off and <b>every</b> Skorpion app sends "
+            "The other computer must be one with SKAI that lets the others use its AI (the switch below, on "
+            "that computer), or any server with the same API, with its firewall letting the port through "
+            f"({ENGINE_PORT} by default) and the model you want already downloaded there.<br><br>"
+            "While connected, the AI engine of this computer is turned off and <b>every</b> Skorpion app sends "
             "its requests, and so your texts, to that computer. The connection is "
             "<b>not encrypted</b>: use it only on a network you trust (your home LAN or a VPN). "
             "The other computer must stay on, or the SKAI features stop working.", "warn"))
@@ -1978,6 +1769,20 @@ class SkaiManager(QtWidgets.QWidget):
         lay.addLayout(brow)
         self.remote_state = label("", "muted", wrap=True)
         lay.addWidget(self.remote_state)
+
+        lay.addSpacing(10)
+        lay.addWidget(label("LET OTHER COMPUTERS USE THIS ONE", "section"))
+        self.share_state = label("…", "bigState")
+        lay.addWidget(self.share_state)
+        lay.addWidget(note(
+            "When it is on, <b>every</b> computer of your network can use the AI of this one, without a password and "
+            "without encryption, and can download or remove its models: turn it on only on a network you trust. "
+            f"The firewall of this computer must let the port {ENGINE_PORT} through."))
+        srow = QtWidgets.QHBoxLayout()
+        self.btn_share = button("", "secondary", self.toggle_share)
+        srow.addWidget(self.btn_share)
+        srow.addStretch()
+        lay.addLayout(srow)
         lay.addStretch()
         return self._scroll(page)
 
@@ -2024,18 +1829,18 @@ class SkaiManager(QtWidgets.QWidget):
             "the wizard or had no Internet connection then. Installing and replacing need Internet; "
             "removing does not."))
 
-        self.row_ollama = self._setup_row(
-            lay, "Ollama  ·  the local AI engine",
-            "Runs the AI models on this computer for every Skorpion app. Install also sets the "
-            "Skorpion service options (only this computer can reach it, Firefox extension allowed). "
-            "Replace downloads the latest version over the installed one: the models stay.")
-        self.btn_ollama_install = self._setup_button(
-            self.row_ollama, "INSTALL", "primary", self.install_ollama,
-            "Download Ollama from ollama.com and install it (needs Internet and your password)")
-        self.btn_ollama_uninstall = self._setup_button(
-            self.row_ollama, "UNINSTALL", "danger", self.uninstall_ollama,
-            "Remove Ollama from this computer (you choose whether the models go too)")
-        self.row_ollama.buttons.addStretch()
+        self.row_engine = self._setup_row(
+            lay, f"{ENGINE}  ·  the local AI engine",
+            f"Runs the AI models on this computer for every Skorpion app ({skai_engine.EMBED_NAME} runs the embedding "
+            "models). It looks at this computer and says which models suit it. Only this computer and the Firefox "
+            "extension can reach it. Reinstall keeps the models.")
+        self.btn_engine_install = self._setup_button(
+            self.row_engine, "INSTALL", "primary", self.install_engine,
+            f"Download {ENGINE} from its GitHub page and install it for your user (needs Internet, no password)")
+        self.btn_engine_uninstall = self._setup_button(
+            self.row_engine, "UNINSTALL", "danger", self.uninstall_engine,
+            f"Remove {ENGINE} from this computer (you choose whether the models go too)")
+        self.row_engine.buttons.addStretch()
 
         self.row_model = self._setup_row(
             lay, "Chat model",
@@ -2057,7 +1862,7 @@ class SkaiManager(QtWidgets.QWidget):
         self.row_vision = self._setup_row(
             lay, "Vision model  ·  add-on",
             "The gallery (sk_images) finds your photos by what they show. The wizard offers it after the chat "
-            "model. It works without Ollama. Download or remove it in the MODELS tab.")
+            "model. It works without the AI engine. Download or remove it in the MODELS tab.")
         self._setup_button(self.row_vision, "OPEN THE MODELS TAB", "secondary",
                            lambda: self.tabs.setCurrentIndex(self.models_index), "Go to the MODELS tab")
         self.row_vision.buttons.addStretch()
@@ -2090,9 +1895,9 @@ class SkaiManager(QtWidgets.QWidget):
         self.row_fox.buttons.addStretch()
 
         self.row_remote = self._setup_row(
-            lay, "Ollama of another PC",
-            "Instead of Ollama on this computer, SKAI can use the one of another computer of your "
-            "network (the wizard's \"Ollama of another PC\" card).")
+            lay, "AI of another PC",
+            "Instead of this computer's, SKAI can use the AI of another computer of your "
+            "network (the wizard's \"AI of another PC\" card).")
         self._setup_button(self.row_remote, "OPEN THE REMOTE PC TAB", "secondary",
                            lambda: self.tabs.setCurrentIndex(self.remote_index), "Go to the REMOTE PC tab")
         self.row_remote.buttons.addStretch()
@@ -2290,17 +2095,17 @@ class SkaiManager(QtWidgets.QWidget):
             self.stat_where.setText("THIS COMPUTER")
             tone(self.stat_where, "")
         if remote:
-            self.stat_ollama.setText("REACHABLE" if st["api"] else "NOT REACHABLE")
-            tone(self.stat_ollama, "remote" if st["api"] else "off")
+            self.stat_engine.setText("REACHABLE" if st["api"] else "NOT REACHABLE")
+            tone(self.stat_engine, "remote" if st["api"] else "off")
         elif st["api"]:
-            self.stat_ollama.setText(f"RUNNING  v{st['version']}")
-            tone(self.stat_ollama, "ok")
+            self.stat_engine.setText(f"RUNNING  v{st['version']}")
+            tone(self.stat_engine, "ok")
         elif not st["installed"]:
-            self.stat_ollama.setText("NOT INSTALLED")
-            tone(self.stat_ollama, "off")
+            self.stat_engine.setText("NOT INSTALLED")
+            tone(self.stat_engine, "off")
         else:
-            self.stat_ollama.setText("OFF")
-            tone(self.stat_ollama, "off")
+            self.stat_engine.setText("OFF")
+            tone(self.stat_engine, "off")
         best = best_model(st["models"])
         self.stat_model.setText(short_name(best["name"]) if best else "—")
 
@@ -2314,7 +2119,7 @@ class SkaiManager(QtWidgets.QWidget):
         if not self._setup_shown:
             self._setup_shown = True
             if not st["installed"] and not st["remote_on"]:
-                self.tabs.setCurrentIndex(self.setup_index)  # nothing to manage before Ollama
+                self.tabs.setCurrentIndex(self.setup_index)  # nothing to manage before the engine
 
     def _can_manage_models(self):
         st = self.state
@@ -2330,11 +2135,13 @@ class SkaiManager(QtWidgets.QWidget):
                 card.setProperty("off", not models_ok)
                 for w in [card] + card.findChildren(QtWidgets.QLabel):
                     repolish(w)
+        self.btn_scan.setEnabled(idle and st.get("installed", False))
+        self.btn_share.setEnabled(idle and st.get("installed", False) and not st.get("remote_on", False))
         for b in self.findChildren(QtWidgets.QPushButton, "variant"):
-            b.setEnabled(models_ok)
+            b.setEnabled(models_ok and bool(b.property("fits")))
         for b in self.findChildren(QtWidgets.QPushButton, "danger"):
             b.setEnabled(models_ok)
-        self.btn_all.setEnabled(idle)   # the APPS tab works also with Ollama off
+        self.btn_all.setEnabled(idle)   # the APPS tab works also with the engine off
         self.btn_service.setEnabled(idle and st.get("installed", False)
                                     and not st.get("remote_on", False))
         self.btn_test.setEnabled(idle)
@@ -2357,11 +2164,11 @@ class SkaiManager(QtWidgets.QWidget):
                 msg = ("The other computer does not answer. Check that it is on, or "
                        "disconnect in the Remote PC tab.")
             elif not st["installed"]:
-                msg = ("Ollama is not installed on this computer (the SKAI setup was skipped), "
+                msg = (f"{ENGINE} is not installed on this computer (the SKAI setup was skipped), "
                        "so models can't be downloaded here. Install it in the SETUP tab, or use "
                        "the AI of another computer: see the Remote PC tab.")
             else:
-                msg = "Ollama is off. Turn it on in the ON / OFF tab to see and manage the models."
+                msg = "The AI engine is off. Turn it on in the ON / OFF tab to see and manage the models."
             self.installed_box.addWidget(label(msg, "muted", wrap=True))
             return
         if not st["models"]:
@@ -2430,7 +2237,7 @@ class SkaiManager(QtWidgets.QWidget):
         else:
             models, best = skai_settings.embed_models(st["models"]), best_embed_model(st["models"])
         auto = f"{AUTO}  ·  {short_name(best['name'])}" if best else \
-            f"{AUTO}  ·  {'none installed' if st['api'] else 'Ollama off'}"
+            f"{AUTO}  ·  {'none installed' if st['api'] else 'AI engine off'}"
         combo.addItem(auto, "")
         for m in sorted(models, key=lambda m: -skai_settings.parameter_count(m)):
             size = (m.get("details") or {}).get("parameter_size") or human_size(m["size"])
@@ -2528,7 +2335,47 @@ class SkaiManager(QtWidgets.QWidget):
         settings = (self.state or {}).get("settings") or skai_settings.read_settings()
         self._choose(None, "enabled", settings.get("skai_enabled", True) is False)
 
+    def _add_card(self, grid, column, name, title, badge, size, tip, download):
+        """A model to click to download it."""
+        card = ClickFrame()
+        card.setObjectName("card")
+        card.setCursor(Qt.CursorShape.PointingHandCursor)
+        card.setToolTip(f"{tip}\n\nClick to download it.")
+        cl = QtWidgets.QVBoxLayout(card)
+        cl.setContentsMargins(12, 10, 12, 10)
+        cl.setSpacing(4)
+        cl.addWidget(label(title, "modelName", wrap=True))
+        cl.addWidget(label(badge, BADGE_IDS[TIERS.index(badge)]), alignment=Qt.AlignmentFlag.AlignLeft)
+        card.size_text = size
+        card.state_label = label(size, "small", wrap=True)
+        cl.addWidget(card.state_label)
+        card.clicked.connect(download)
+        grid.addWidget(card, 0, column)
+        self.cards[name] = card
+
+    def _fill_scan(self, st):
+        """The cards of the models Colibrì's scan chose for this computer."""
+        found = st["scan"]
+        if found == getattr(self, "_scan_shown", None):
+            return
+        self._scan_shown = found
+        for name in self.scan_cards:
+            del self.cards[name]
+        clear_layout(self.scan_grid)
+        chosen = skai_engine.cards(found)
+        for i, (badge, m) in enumerate(chosen):
+            self._add_card(self.scan_grid, i, m["id"], m["name"], badge,
+                           f"{m['gb']:g} GB  ·  {skai_engine.speed_text(m)}", card_tip(m),
+                           lambda m=m: self.request_download(m["id"], m["gb"] * 1e9, m["name"]))
+        self.scan_cards = [m["id"] for _b, m in chosen]
+        machine = re.sub(r", a CPU that computes [^,]*", "", found.get("machine") or "")
+        self.scan_text.setText(
+            f"Not scanned yet: {ENGINE} looks at this computer when it is installed." if not found else
+            f"{ENGINE} looked at this computer ({machine}) and chose these models." if chosen else
+            f"{machine}. {NO_ADVICE}")
+
     def _fill_cards(self, st):
+        self._fill_scan(st)
         names = {m["name"] for m in st["models"]} if not st["remote_on"] else set()
         for tag, card in self.cards.items():
             installed = full_name(tag) in names
@@ -2545,11 +2392,11 @@ class SkaiManager(QtWidgets.QWidget):
         self.btn_vision_old.setVisible(bool(st.get("vision_old")))
         self.btn_vision_old.setText(f"REMOVE THE OLD VISION MODELS  ·  {human_size(st.get('vision_old') or 0)}")
         if st["remote_on"]:
-            self.qwen_hint.setText("Disabled while this computer uses the AI of another computer.")
+            self.cards_hint.setText("Disabled while this computer uses the AI of another computer.")
         elif not st["api"]:
-            self.qwen_hint.setText("Turn Ollama on (ON / OFF tab) to download models.")
+            self.cards_hint.setText("Turn the AI engine on (ON / OFF tab) to download models.")
         else:
-            self.qwen_hint.setText("Hover a card for details. Click it to download that model.")
+            self.cards_hint.setText("Hover a card for details. Click it to download that model." if self.scan_cards else "")
 
     def _fill_service(self, st):
         tone = ""
@@ -2557,25 +2404,25 @@ class SkaiManager(QtWidgets.QWidget):
             self.service_state.setText("OFF  ·  USING ANOTHER COMPUTER")
             tone = "remote"
             self.service_text.setText(
-                "The local Ollama is off because this computer uses the AI of another one. "
+                "The AI engine of this computer is off because this computer uses the AI of another one. "
                 "Disconnect in the Remote PC tab to use this computer again.")
             self.btn_service.setText("TURN ON")
         elif not st["installed"]:
             self.service_state.setText("NOT INSTALLED")
             tone = "off"
             self.service_text.setText(
-                "Ollama is not installed on this computer: the SKAI setup was skipped. "
+                f"{ENGINE} is not installed on this computer: the SKAI setup was skipped. "
                 "Install it in the SETUP tab, or use the AI of another computer (Remote PC tab).")
             self.btn_service.setText("TURN ON")
         elif st["api"]:
             self.service_state.setText("ON")
             tone = "ok"
-            self.service_text.setText("Ollama is running and the Skorpion apps can use the AI.")
+            self.service_text.setText(f"{ENGINE} is running and the Skorpion apps can use the AI.")
             self.btn_service.setText("TURN OFF")
         else:
             self.service_state.setText("OFF")
             tone = "off"
-            self.service_text.setText("Ollama is off: the SKAI features of the Skorpion apps "
+            self.service_text.setText("The AI engine is off: the SKAI features of the Skorpion apps "
                                       "don't work until you turn it on.")
             self.btn_service.setText("TURN ON")
         self.service_state.setProperty("tone", tone)
@@ -2601,8 +2448,8 @@ class SkaiManager(QtWidgets.QWidget):
     def _fill_remote(self, st):
         cfg = st["remote_cfg"]
         if cfg.get("host") and not self.remote_edit.text():
-            h, p = cfg["host"], cfg.get("port", OLLAMA_PORT)
-            self.remote_edit.setText(h if p == OLLAMA_PORT else
+            h, p = cfg["host"], cfg.get("port", ENGINE_PORT)
+            self.remote_edit.setText(h if p == ENGINE_PORT else
                                      (f"[{h}]:{p}" if ":" in h else f"{h}:{p}"))
         if st["remote_on"]:
             best = best_model(st["models"])
@@ -2620,9 +2467,15 @@ class SkaiManager(QtWidgets.QWidget):
             self.remote_state.setText("Not connected: the AI runs on this computer.")
             self.remote_state.setObjectName("muted")
         repolish(self.remote_state)
+        on = st["shared"]
+        self.share_state.setText("ON" if on else "OFF")
+        self.share_state.setProperty("tone", "remote" if on else "")
+        repolish(self.share_state)
+        self.btn_share.setText("TURN OFF" if on else "TURN ON")
 
     # ── models: download ───────────────────────────────────────────────────
-    def request_download(self, name):
+    def request_download(self, name, size=None, title=""):
+        """name: as skai_engine.pull() takes it; size in bytes."""
         if self.busy_job:
             return
         st = self.state
@@ -2631,55 +2484,37 @@ class SkaiManager(QtWidgets.QWidget):
                       "AI of another computer.")
             return
         if not st["api"]:
-            self.info("Download", "Ollama is off. Turn it on in the ON / OFF tab first.")
+            self.info("Download", "The AI engine is off. Turn it on in the ON / OFF tab first.")
             return
-        name = name.strip()
-        if full_name(name) in {m["name"] for m in st["models"]}:
-            self.info("Download", f"{short_name(full_name(name))} is already installed.")
+        nice = title or name
+        if full_name(name) in {m["name"] for m in st["models"]} or name in self._from_hub():
+            self.info("Download", f"{nice} is already installed.")
             return
-        if "cloud" in full_name(name).rsplit(":", 1)[-1].lower():
-            self.info("Download", f"{name} is a cloud model: it does not run on this "
-                      "computer, so SKAI can't use it.")
-            return
-        self.start_action(lambda job, n: _lookup(n), name, title="Download",
-                          done=lambda res, n=name: self._confirm_download(n, res))
-        self.progress_label.setText(f"Looking up {name} on ollama.com…")
-
-    def _confirm_download(self, name, res):
-        exists, size = res
-        if exists is False:
-            QtCore.QTimer.singleShot(0, lambda: self.warn(
-                "Model not found", f"Ollama has no downloadable model called “{name}”.\n\n"
-                "Check the name in the list of suggestions. Some models of the library run only in "
-                "Ollama's cloud and can't be downloaded."))
-            return
-        QtCore.QTimer.singleShot(0, lambda: self._decide_download(name, size))
-
-    def _decide_download(self, name, size):
-        if self.busy_job:   # the size check has not fully finished yet
-            QtCore.QTimer.singleShot(50, lambda: self._decide_download(name, size))
-            return
-        models = self.state["models"] if self.state else []
-        nice = short_name(full_name(name))
-        size_txt = human_size(size) if size else "unknown size"
+        if size is None and name in skai_engine.EMBEDDINGS:
+            size = skai_engine.EMBEDDINGS[name][1]
         free = free_space()
         if size and free is not None and size * 1.05 > free:
             extra = ""
-            if models:
+            if st["models"]:
                 extra = "<br><br>Removing the installed models first would free " \
-                        f"{human_size(sum(m['size'] for m in models))}."
+                        f"{human_size(sum(m['size'] for m in st['models']))}."
             self.choose("Not enough disk space",
-                        f"<b>{html.escape(nice)}</b> needs {size_txt}, but only "
+                        f"<b>{html.escape(nice)}</b> needs {human_size(size)}, but only "
                         f"{human_size(free)} are free.{extra}",
                         [("OK", QtWidgets.QMessageBox.ButtonRole.RejectRole)],
                         QtWidgets.QMessageBox.Icon.Warning)
             return
-        if self.choose("Download", f"Download <b>{html.escape(nice)}</b> ({size_txt})?",
+        if self.choose("Download", f"Download <b>{html.escape(nice)}</b> ({human_size(size)})?",
                        [("Download", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
                         ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
             return
-        self.start_action(job_pull, full_name(name), cancellable=True, title="Download failed",
+        self.start_action(job_pull, name, cancellable=True, title="Download failed",
                           done=self._downloaded)
+
+    @staticmethod
+    def _from_hub():
+        """The installed models as owner/repository:version."""
+        return {f"{m.get('repo')}:{m.get('quant')}" for m in skai_engine.models().values()}
 
     def _downloaded(self, name):
         QtCore.QTimer.singleShot(0, lambda: self._after_download(name))
@@ -2734,50 +2569,49 @@ class SkaiManager(QtWidgets.QWidget):
     # ── models: by name ────────────────────────────────────────────────────
     def download_by_name(self):
         name = self.search_edit.text().strip()
-        if not name:
-            return
-        versions = library_versions(name)
-        if len(versions) > 1:          # more than one version: the user clicks the one to download
-            self._show_versions(name, versions)
+        if not name or self.busy_job:
             return
         self.version_box.hide()
-        self.request_download(name)
-
-    def _show_versions(self, name, versions, quiet=False):
-        self._versions_for = (name, versions)
-        if not quiet:
-            log(f"Versions of {name}: {', '.join(versions)}")
-        clear_layout(self.version_row)
-        entry = library_entry(name) or {}
-        if "embedding" in [c.lower() for c in entry.get("caps", [])]:
-            title = (f"{name} is an embedding model: it can't chat; the apps that search by meaning "
-                     "can use it. Click a version to download it.")
+        known = next((m for m in (self.state or {}).get("scan", {}).get("models", []) if m["id"] == name), None)
+        if known:
+            self.request_download(name, known["gb"] * 1e9, known["name"])
+        elif name in skai_engine.EMBEDDINGS:
+            self.request_download(name)
+        elif re.fullmatch(r"[\w.-]+/[\w.-]+", name):
+            self.start_action(lambda _job: skai_engine.versions(name), title="Model not available",
+                              done=lambda found: self._show_versions(name, found))
+            self.progress_label.setText(f"Looking at the versions of {name}…")
         else:
-            title = (f"Versions of {name}: the number is the size in billions of parameters (bigger = "
-                     "better answers, but more RAM and disk). Click one to download it.")
+            self.suggest.search()
+
+    def _show_versions(self, repo, versions, quiet=False):
+        self._versions_for = (repo, versions)
+        if not quiet:
+            log(f"Versions of {repo}: {', '.join(v['version'] for v in versions)}")
+        clear_layout(self.version_row)
+        if any(v["fits"] for v in versions):
+            title = (f"Versions of {repo}: a bigger one answers better, but needs more memory and is slower. "
+                     "★ suits this computer best. Click one to download it.")
+        else:
+            title = f"{repo} is too big for this computer. " + (versions[0]["reason"] + "." if versions else "")
         self.version_title.setText(title)
-        installed = {m["name"] for m in (self.state or {}).get("models", [])}
-        for size in versions:
-            tag = f"{name}:{size}"
-            have = full_name(tag) in installed
-            b = button(size + ("  ✓" if have else ""), "variant",
-                       lambda _=False, t=tag: self.request_download(t))
-            b.setToolTip(f"{tag} is already installed" if have else f"Download {tag}")
-            b.setEnabled(self._can_manage_models() and self.busy_job is None)
-            self.version_row.addWidget(b)
-        self.version_row.addStretch()
+        installed = self._from_hub()
+        for v in versions:
+            tag = f"{repo}:{v['version']}"
+            have = tag in installed
+            b = button(f"{v['version']}  ·  {v['gb']:.2f} GB" + ("  ✓" if have else "  ★" if v["recommended"] and v["fits"]
+                                                                  else ""), "variant",
+                       lambda _=False, t=tag, n=v["gb"] * 1e9: self.request_download(t, n))
+            b.setToolTip("Already installed" if have else version_tip(v))
+            b.setProperty("fits", v["fits"])
+            b.setEnabled(v["fits"] and self._can_manage_models() and self.busy_job is None)
+            n = self.version_row.count()
+            self.version_row.addWidget(b, n // 3, n % 3)
         self.version_box.show()
 
-    def _check_list(self):
-        """Says so when the suggestion list can't be shown (no Internet)."""
-        job = ModelCompleter._job
-        if self.search_edit.text().strip() and ModelCompleter.index is None:
-            if job is not None and job.isRunning():
-                QtCore.QTimer.singleShot(500, self._check_list)   # still downloading the list
-                return
-            self.search_status.setText("No Internet connection: the list of models can't be shown.")
-        else:
-            self.search_status.setText("")
+    def scan(self):
+        if not self.busy_job:
+            self.start_action(job_scan, title="Could not look at this computer")
 
     # ── setup tab ──────────────────────────────────────────────────────────
     @staticmethod
@@ -2790,16 +2624,19 @@ class SkaiManager(QtWidgets.QWidget):
         if not st:
             return
         if st["remote_on"]:
-            self._tone(self.row_ollama.state_label, "OFF  ·  USING ANOTHER PC", "remote")
+            self._tone(self.row_engine.state_label, "OFF  ·  USING ANOTHER PC", "remote")
         elif st["installed"]:
-            v = st["version"] or st["cli_version"]
-            self._tone(self.row_ollama.state_label,
+            v = st["engine_version"].lstrip("v")
+            self._tone(self.row_engine.state_label,
                        "INSTALLED" + (f"  v{v}" if v else "") + ("" if st["api"] else "  ·  OFF"),
                        "ok" if st["api"] else "off")
         else:
-            self._tone(self.row_ollama.state_label, "NOT INSTALLED", "off")
-        self.btn_ollama_install.setText("REPLACE  ·  LATEST VERSION" if st["installed"] else "INSTALL")
-        self.btn_ollama_uninstall.setVisible(st["installed"])
+            self._tone(self.row_engine.state_label, "NOT INSTALLED", "off")
+        self.btn_engine_install.setText(
+            "INSTALL" if not st["installed"] else
+            "REINSTALL" if st["engine_version"].lstrip("v") == skai_engine.VERSION.lstrip("v") else
+            f"UPDATE TO v{skai_engine.VERSION.lstrip('v')}")
+        self.btn_engine_uninstall.setVisible(st["installed"])
 
         best = best_model(st["models"])
         if st["remote_on"]:
@@ -2858,16 +2695,16 @@ class SkaiManager(QtWidgets.QWidget):
 
     def _enable_setup(self, st, idle):
         remote = st.get("remote_on", False)
-        self.btn_ollama_install.setEnabled(idle and not remote)
-        self.btn_ollama_uninstall.setEnabled(idle and not remote)
+        self.btn_engine_install.setEnabled(idle and not remote)
+        self.btn_engine_uninstall.setEnabled(idle and not remote)
         self.btn_group.setEnabled(idle)
         for b in (self.btn_fox_install, self.btn_fox_file, self.btn_fox_remove, self.btn_vision_engine,
-                  self.btn_vision_old, self.vision_card):      # these don't need Ollama
+                  self.btn_vision_old, self.vision_card):      # these don't need the engine
             b.setEnabled(idle)
         if remote:
             tip = "Disabled while this computer uses the AI of another one (REMOTE PC tab)."
-            self.btn_ollama_install.setToolTip(tip)
-            self.btn_ollama_uninstall.setToolTip(tip)
+            self.btn_engine_install.setToolTip(tip)
+            self.btn_engine_uninstall.setToolTip(tip)
 
     def click_vision(self):
         if self.busy_job:
@@ -2910,7 +2747,7 @@ class SkaiManager(QtWidgets.QWidget):
             return
         if self.choose("Remove the old vision models",
                        "Delete the models that described the photos before (Qwen 3.5, Gemma 4, Mirage) and their engine?"
-                       "<br><br>No app uses them any more. The chat models of Ollama are not touched.",
+                       "<br><br>No app uses them any more. The chat models are not touched.",
                        [("Remove", QtWidgets.QMessageBox.ButtonRole.DestructiveRole),
                         ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
             return
@@ -2931,56 +2768,81 @@ class SkaiManager(QtWidgets.QWidget):
     def _setup_password(self, what):
         return self.ask_password(f"Root permissions are needed to {what}.")
 
-    def install_ollama(self):
+    def install_engine(self):
         st = self.state
         if self.busy_job or not st or st["remote_on"]:
             return
-        replace = st["installed"]
+        if st["problem"]:
+            self.warn(f"{ENGINE} can't run here", st["problem"])
+            return
+        again = st["installed"]
         if self.choose(
-                "Replace Ollama" if replace else "Install Ollama",
-                ("Download the latest Ollama from ollama.com and install it over the one you have?"
-                 "<br><br>The downloaded models stay." if replace else
-                 "Download Ollama from ollama.com and install it?<br><br>It needs an Internet "
-                 "connection and about 1-2 GB. Then download a model in the MODELS tab."),
-                [("Replace" if replace else "Install", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
+                f"Install {ENGINE}",
+                (f"Download {ENGINE} again and install it over the one you have?<br><br>The downloaded models stay."
+                 if again else
+                 f"Download {ENGINE} and install it?<br><br>It needs an Internet connection and about "
+                 f"{human_size(skai_engine.download_size())}. It then looks at this computer and says which models suit it."),
+                [("Install", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
                  ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
             return
-        password = self._setup_password("install Ollama")
+        if st["taken"]:
+            self._find_port(again)
+        else:
+            self._install_engine(again)
+
+    def _install_engine(self, again):
+        self.start_action(job_install_engine, again, cancellable=True, title=f"Could not install {ENGINE}",
+                          done=lambda _r: self._after_engine(again))
+
+    def _find_port(self, again):
+        """Another service answers on the engine's port: which one, and may it be turned off?"""
+        password = self._setup_password(f"find out which program uses the port {ENGINE_PORT}")
         if password is False:
             return
-        self.start_action(job_install_ollama, password, done=lambda _r: self._after_ollama(replace),
-                          title="Could not install Ollama")
+        self.start_action(job_find_port, password, title=f"Could not install {ENGINE}",
+                          done=lambda found: self._after_action(self._ask_port, again, password, *found))
 
-    def _after_ollama(self, replace):
-        if not replace:
-            self.info("Ollama installed",
-                      "Ollama is installed and running. Now download a model in the MODELS tab: "
+    def _after_action(self, then, *args):
+        """then(*args), once the running action has finished."""
+        QtCore.QTimer.singleShot(50, lambda: self._after_action(then, *args) if self.busy_job else then(*args))
+
+    def _ask_port(self, again, password, unit, of_user):
+        if self.choose("Another program is in the way",
+                       f"The service <b>{html.escape(unit)}</b> uses the port {ENGINE_PORT}, where the Skorpion apps look "
+                       f"for the AI. {ENGINE} takes its place.<br><br>Turn <b>{html.escape(unit)}</b> off, also at the next "
+                       "starts? Its files and its models stay on the disk.",
+                       [("Turn it off and go on", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
+                        ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)],
+                       QtWidgets.QMessageBox.Icon.Warning) != 0:
+            return
+        self.start_action(job_free_port, password, unit, of_user, title=f"Could not install {ENGINE}",
+                          done=lambda _r: self._after_action(self._install_engine, again))
+
+    def _after_engine(self, again):
+        if not again:
+            self.info(f"{ENGINE} installed",
+                      f"{ENGINE} is installed and running. Now download a model in the MODELS tab: "
                       "the SKAI features work once a model is there.")
             self.tabs.setCurrentIndex(self.models_index)
 
-    def uninstall_ollama(self):
+    def uninstall_engine(self):
         st = self.state
         if self.busy_job or not st or st["remote_on"] or not st["installed"]:
             return
-        n = len(st["models"])
+        n = len(skai_engine.models())
         choice = self.choose(
-            "Uninstall Ollama",
-            "Remove Ollama from this computer?<br><br>Without it the SKAI features of the Skorpion "
+            f"Uninstall {ENGINE}",
+            f"Remove {ENGINE} from this computer?<br><br>Without it the SKAI features of the Skorpion "
             "apps stop working (unless you use another PC, REMOTE PC tab). You can install it again "
             "here.<br><br><b>Keep the models</b>: they stay on disk and work again after a new "
             "install.<br><b>Remove the models too</b>: frees their disk space"
-            + (f" ({n} model{'s' if n != 1 else ''})" if st["api"] else "") + ".",
+            f" ({n} model{'s' if n != 1 else ''}).",
             [("Uninstall, remove the models too", QtWidgets.QMessageBox.ButtonRole.DestructiveRole),
              ("Uninstall, keep the models", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
              ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)],
             icon=QtWidgets.QMessageBox.Icon.Warning)
-        if choice not in (0, 1):
-            return
-        password = self._setup_password("uninstall Ollama")
-        if password is False:
-            return
-        self.start_action(job_uninstall_ollama, password, choice == 0,
-                          title="Could not uninstall Ollama")
+        if choice in (0, 1):
+            self.start_action(job_uninstall_engine, choice == 0, title=f"Could not uninstall {ENGINE}")
 
     def toggle_group(self):
         st = self.state
@@ -3047,22 +2909,14 @@ class SkaiManager(QtWidgets.QWidget):
             return
         turn_on = not st["api"]
         if not turn_on:
-            if self.choose("Turn Ollama off",
-                           "Turn the local Ollama off?<br><br>The models stay on disk. "
+            if self.choose("Turn the AI engine off",
+                           "Turn the AI engine of this computer off?<br><br>The models stay on disk. "
                            "The SKAI features of the Skorpion apps stop working until you turn "
                            "it on again here (it stays off after a restart too).",
                            [("Turn off", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
                             ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
                 return
-        password = None
-        if st["unit"] and (turn_on or st["active"] or st["enabled"]):
-            password = self.ask_password(
-                "Root permissions are needed to " + ("start" if turn_on else "stop")
-                + " the Ollama service.")
-            if password is False:
-                return
-        self.start_action(job_service, turn_on, password,
-                          title="Could not turn Ollama " + ("on" if turn_on else "off"))
+        self.start_action(job_service, turn_on, title="Could not turn the AI engine " + ("on" if turn_on else "off"))
 
     # ── remote computer ────────────────────────────────────────────────────
     def _remote_edited(self):
@@ -3101,12 +2955,12 @@ class SkaiManager(QtWidgets.QWidget):
     def _tested(self, host, port, res):
         best = best_model(res["models"])
         if best:
-            text = (f"✓  Ollama {res['version']} answers on {host}:{port}, with "
+            text = (f"✓  The AI of {host}:{port} answers, with "
                     f"{len(res['models'])} model(s). Apps set to Automatic would use "
                     f"{short_name(best['name'])} ({human_size(best['size'])}).")
             self.remote_result.setObjectName("ok")
         else:
-            text = (f"✓  Ollama {res['version']} answers on {host}:{port}, but it has NO "
+            text = (f"✓  The AI of {host}:{port} answers, but it has NO "
                     "model: download one on that computer first, or the SKAI features "
                     "won't work.")
             self.remote_result.setObjectName("error")
@@ -3122,7 +2976,7 @@ class SkaiManager(QtWidgets.QWidget):
         st = self.state or {}
         local = ""
         if st.get("installed"):
-            local = ("<br><br>The local Ollama will be <b>turned off</b> (your local models "
+            local = ("<br><br>The AI engine of this computer will be <b>turned off</b> (your local models "
                      "stay on disk) and turned on again when you disconnect.")
         if self.choose("Connect to another computer",
                        f"Use the AI of <b>{html.escape(host)}:{port}</b> for every Skorpion "
@@ -3132,35 +2986,37 @@ class SkaiManager(QtWidgets.QWidget):
                         ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)],
                        QtWidgets.QMessageBox.Icon.Warning) != 0:
             return
-        password = None
-        if st.get("unit") and (st.get("active") or st.get("enabled")):
-            password = self.ask_password("Root permissions are needed to turn off the local "
-                                         "Ollama service.")
-            if password is False:
-                return
-        self.start_action(job_connect, host, port, password, title="Connection failed")
+        self.start_action(job_connect, host, port, title="Connection failed")
+
+    def toggle_share(self):
+        st = self.state
+        if self.busy_job or not st:
+            return
+        on = not st["shared"]
+        if on and self.choose("Let other computers use this one",
+                              "Let <b>every</b> computer of your network use the AI of this one, without a password?"
+                              "<br><br>They can also download and remove its models: do this only on a network you trust.",
+                              [("Turn on", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
+                               ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)],
+                              QtWidgets.QMessageBox.Icon.Warning) != 0:
+            return
+        self.start_action(job_share, on, title="Not changed")
 
     def disconnect_remote(self):
         if self.busy_job:
             return
         st = self.state or {}
-        restore = st.get("remote_cfg", {}).get("local_was_enabled", True) and st.get("unit")
+        restore = st.get("remote_cfg", {}).get("local_was_enabled", True) and st.get("installed")
         if self.choose("Disconnect",
                        "Stop using the other computer?"
-                       + ("<br><br>The local Ollama will be turned on again." if restore else
-                          "<br><br>This computer has no local Ollama running, so the SKAI "
+                       + ("<br><br>The AI engine of this computer will be turned on again." if restore else
+                          "<br><br>The AI engine of this computer is not in use, so the SKAI "
                           "features will stop working."),
                        [("Disconnect", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
                         ("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:
             return
-        password = None
-        if restore:
-            password = self.ask_password("Root permissions are needed to start the local "
-                                         "Ollama service again.")
-            if password is False:
-                return
         self.remote_test = None
-        self.start_action(job_disconnect, password, title="Disconnect")
+        self.start_action(job_disconnect, title="Disconnect")
 
     # ── window ─────────────────────────────────────────────────────────────
     def keyPressEvent(self, event):
@@ -3171,7 +3027,7 @@ class SkaiManager(QtWidgets.QWidget):
 
     def closeEvent(self, event):
         if self.busy_job:
-            if self.busy_job.fn in (job_pull, job_vision_install):
+            if self.busy_job.fn in (job_pull, job_vision_install, job_install_engine):
                 if self.choose("Download running", "A download is running. Stop it and close?",
                                [("Stop and close", QtWidgets.QMessageBox.ButtonRole.AcceptRole),
                                 ("Keep going", QtWidgets.QMessageBox.ButtonRole.RejectRole)]) != 0:

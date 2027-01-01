@@ -6,7 +6,7 @@ languages into numbers that can be compared. The gallery (sk_images) finds photo
 
 The setup wizard and SKAI Manager install and remove it with this file; the apps only look for it in
 ~/.local/share/skorpion-suite/vision/<ID>/ (or the same place under /usr/share, from a package) and
-download nothing. It does not run in Ollama, which has no models of this kind, but in ONNX Runtime
+download nothing. It does not run in the AI engine (skai_engine.py) but in ONNX Runtime
 inside the app: PACKAGES are the system packages that need to be there.
 
 The files come from Hugging Face at a fixed version and are checked with their SHA-256."""
